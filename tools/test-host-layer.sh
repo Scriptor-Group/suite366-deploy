@@ -439,6 +439,35 @@ K3S_CONFIG="$BRW/k3s-config.yaml" vals_run "$BOFF"
 check    "browser éteint par l'admin : un seul bloc"  "$(grep -c '^browser:' "$BOFF/values.yaml")" "1"
 contains "browser éteint par l'admin : reste éteint"  "$(sed -n '/^browser:/,$p' "$BOFF/values.yaml")" "  enabled: false"
 absent   "browser éteint par l'admin : rien d'injecté" "$(sed -n '/^browser:/,$p' "$BOFF/values.yaml")" "singleNode"
+# browser.egress : le sous-bloc qui rend un intranet OUVRABLE (neverCidrs réduit au cluster
+# et au nœud), sans rien ouvrir. Ajouté à un bloc browser allumé qui ne l'a pas, jamais par-dessus.
+if python3 -c "import yaml,sys; e=yaml.safe_load(open(sys.argv[1]))['browser']['egress']; assert e=={'neverCidrs':'10.42.0.0/16,10.43.0.0/16,10.99.0.1/32','allowHosts':'','intranetCidrs':[],'denyCidrs':''}, e" "$BRW/values.yaml" 2>/dev/null; then ok "egress : bloc créé avec le navigateur, cluster et nœud jamais ouvrables, rien d'ouvert"; else ko "egress : bloc créé avec le navigateur, cluster et nœud jamais ouvrables, rien d'ouvert" "$(sed -n '/^  egress:/,$p' "$BRW/values.yaml" | tr '\n' '|')"; fi
+absent   "egress : navigateur éteint par l'admin, rien d'injecté" "$(cat "$BOFF/values.yaml")" "egress:"
+# Une box du 20/11 : bloc browser du modèle d'alors, sans egress.
+BEG="$WORK/browser-egress"; mkdir -p "$BEG/llm"; cp "$BOX/llm/.env" "$BEG/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$BEG/llm/profiles.sh"
+sed '/^  # Egress proxy/,$d' "$BRW/values.yaml" > "$BEG/values.yaml"
+absent   "egress (box du 20/11) : point de départ sans le bloc" "$(cat "$BEG/values.yaml")" "egress:"
+K3S_CONFIG="$BRW/k3s-config.yaml" vals_run "$BEG"
+if python3 -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1]))['browser']; assert d['egress']['neverCidrs']=='10.42.0.0/16,10.43.0.0/16,10.99.0.1/32' and d['egress']['intranetCidrs']==[] and d['networkPolicy']['apiserverCidrs']==['10.99.0.1/32'] and d['maxPerUser']==2" "$BEG/values.yaml" 2>/dev/null; then ok "egress (box du 20/11) : sous-bloc ajouté, le reste du bloc intact"; else ko "egress (box du 20/11) : sous-bloc ajouté, le reste du bloc intact" "$(sed -n '/^browser:/,$p' "$BEG/values.yaml" | tr '\n' '|')"; fi
+before="$(sha256sum < "$BEG/values.yaml")"
+K3S_CONFIG="$BRW/k3s-config.yaml" vals_run "$BEG"
+check    "egress : une fois ajouté, plus rien à converger" "$(sha256sum < "$BEG/values.yaml")" "$before"
+# Des entrées posées depuis l'app ne sont jamais réécrites par la convergence.
+sed -i 's|^    allowHosts: ""|    allowHosts: "intranet.test=192.168.50.0/24"|; s|^    intranetCidrs: \[\]|    intranetCidrs: ["192.168.50.0/24"]|' "$BEG/values.yaml"
+before="$(sha256sum < "$BEG/values.yaml")"
+K3S_CONFIG="$BRW/k3s-config.yaml" vals_run "$BEG"
+check    "egress : les sites ouverts depuis l'app survivent à la convergence" "$(sha256sum < "$BEG/values.yaml")" "$before"
+# Plages k3s non standard : lues dans la config, pas supposées.
+BCC="$WORK/browser-egress-cidr"; mkdir -p "$BCC/llm"; cp "$BOX/llm/.env" "$BCC/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$BCC/llm/profiles.sh"
+sed '/^  # Egress proxy/,$d' "$BRW/values.yaml" > "$BCC/values.yaml"
+printf 'node-ip: 10.99.0.1\ncluster-cidr: 10.52.0.0/16\nservice-cidr: 10.53.0.0/16\n' > "$BCC/k3s-config.yaml"
+K3S_CONFIG="$BCC/k3s-config.yaml" vals_run "$BCC"
+contains "egress : plages de pods et de Services lues dans la config k3s" "$(cat "$BCC/values.yaml")" 'neverCidrs: "10.52.0.0/16,10.53.0.0/16,10.99.0.1/32"'
+# Sans adresse de nœud, pas de bloc : l'egress refuserait de démarrer sur un neverCidrs qui ne la couvre pas.
+BNN="$WORK/browser-egress-nonode"; mkdir -p "$BNN/llm"; cp "$BOX/llm/.env" "$BNN/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$BNN/llm/profiles.sh"
+sed '/^  # Egress proxy/,$d' "$BRW/values.yaml" > "$BNN/values.yaml"
+K3S_CONFIG="$WORK/absent.yaml" vals_run "$BNN"
+absent   "egress : sans node-ip connu, rien d'ajouté (défaut du chart : tout fermé)" "$(cat "$BNN/values.yaml")" "egress:"
 
 # Un admin qui a déjà réglé les délais garde ses valeurs, même non citées.
 TUNED="$WORK/tuned"; mkdir -p "$TUNED/llm"; cp "$BOX/llm/.env" "$TUNED/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$TUNED/llm/profiles.sh"

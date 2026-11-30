@@ -1024,8 +1024,39 @@ LAN interfaces with their current addresses, the internal IP), refreshed at
 boot, on every address change through a NetworkManager dispatcher hook, and by
 the daily `check`: it is what the app's *Appliance* overview shows as "reach
 this box at 192.168.1.72" — the pod has no other way of knowing the host's LAN.
-The
-apply reuses the box's install-time parameters (`values.yaml`, `llm/.env`,
+
+**Intranet sites for the agents' browser** travel over the same bridge. The
+agents' browser leaves through its egress proxy only, and the proxy refuses
+every private address: on a box with no Internet it reaches nothing. An
+appliance administrator lists the sites it may open in the app's *Appliance >
+Agents' browser* page — a name (or `*.domain`) pinned to one or more networks,
+or a network alone for access by address. The app drops
+`browser-egress-requested` (JSON, the full list), `suite366-browser-egress.path`
+runs `update.sh browser-egress consume-trigger`, and the host **revalidates
+everything, from scratch**: private IPv4 networks only (RFC 1918), `/8` at the
+widest, never the pod or Service ranges, never the node, never the box itself.
+What is accepted is written in place in `values.yaml`, in the three keys this
+command owns — `browser.egress.allowHosts` (what the proxy lets through),
+`intranetCidrs` (what its NetworkPolicy opens, chart `drive` >= 0.12.0) and
+`denyCidrs` (the box's own addresses and its docker bridge, inside the open
+networks: opening the LAN the box sits on must not hand the browser the
+instance seen from the LAN side) — then the release is rolled with `--atomic`
+**from the deployed chart, rebuilt out of Helm's release record**, so a box
+with no Internet needs no registry. A refusal changes nothing and is reported
+in `browser-egress.json` with a code and the rank of the entry, never the
+value; a failed roll puts the previous `values.yaml` back. A request made while
+an update or a model switch is running is refused (`busy`), not queued. Only
+ports 80 and 443 are open. `suite366-browser-egress-refresh.service` recomputes
+the box's addresses at boot and on every address change (the same
+NetworkManager hook) and rolls only when they moved. `browser-egress.json`'s
+presence is the app's cue, as with `power.json`; it is published only once
+`values.yaml` carries the `browser.egress` block, which `update.sh apply`
+converges on a box installed earlier. A name must be resolved by the DNS
+servers the box uses: an mDNS-only name is not, an Active Directory `.local`
+domain served by a regular DNS server is. `sudo update.sh browser-egress show`
+lists the entries in place.
+
+The apply reuses the box's install-time parameters (`values.yaml`, `llm/.env`,
 `update.env`) — nothing is re-asked. After each apply, `update.sh` refreshes
 itself from the repo and re-installs the trigger units, so the update mechanism
 itself rolls forward with regular updates. That refresh is signature-verified on
@@ -1366,6 +1397,16 @@ app version).
   state. Do not loosen.
 - `/opt/suite366/llm/.env` is **0600** (vLLM key, HF token).
 - `/opt/suite366/values.yaml` is **0600** (vLLM key copy fed to Helm).
+- **Intranet sites for the agents' browser** are the one place where a request
+  from the app ends up rewriting `values.yaml` and opening a NetworkPolicy
+  towards the customer's LAN. The pod is treated as hostile: the host
+  revalidates the request (private networks only, never the cluster, the node
+  or the box), reads the trigger once from a root-only copy, and a network that
+  contains the box keeps the box's own addresses denied. Opening a whole
+  network gives the agents' browser everything in it on ports 80/443 (a router's
+  admin page included): prefer a name pinned to a narrow network. Between a
+  change of the box's LAN address and the refresh that follows it (seconds,
+  minutes when the box is busy), the new address is not yet denied.
 - `/usr/local/share/suite366-local-ca.crt` is **0644** - a *public* CA cert,
   safe to scp to client machines as-is (no `sudo cat` needed).
 - The `curl|sudo bash` chain (k3s, Helm, this installer) relies on TLS +
