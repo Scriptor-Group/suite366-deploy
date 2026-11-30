@@ -92,6 +92,13 @@ jobs:
       # the right interfaces, first the default-route one, never the plumbing.
       - name: Host facts (LAN addresses for the app) self-test
         run: ./tools/test-host-facts.sh
+      # Intranet sites for the agents' browser: the request comes from the pod and
+      # ends in a NetworkPolicy towards the customer's LAN. Every refusal (public
+      # address, the cluster, the node, the box itself, a symlinked trigger), the
+      # roll from the deployed chart with no registry, values.yaml put back when
+      # the roll fails, the box's own address following a DHCP change.
+      - name: Agents' browser intranet sites (from the app) self-test
+        run: ./tools/test-browser-egress.sh
       # The trust bootstrap: the signing key is embedded and always present, no
       # root code runs on TLS alone, check never refreshes the updater, helm is pinned.
       - name: Trust bootstrap self-test

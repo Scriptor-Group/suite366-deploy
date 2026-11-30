@@ -61,6 +61,16 @@
 #                 192.168.1.72"). Run at boot, by NetworkManager on every
 #                 address change, by `check` and by install-units; cheap,
 #                 offline-safe, no cluster needed.
+#   browser-egress consume-trigger | refresh | show
+#                 the intranet sites the agents' browser may open, set from the
+#                 app (Appliance → Agents' browser). `consume-trigger` takes the
+#                 request the app dropped, REVALIDATES it (private IPv4 only,
+#                 never the cluster, never the box), rewrites
+#                 browser.egress.{allowHosts,intranetCidrs,denyCidrs} in
+#                 values.yaml and rolls the release from the deployed chart (no
+#                 registry needed). `refresh` recomputes the box's own
+#                 addresses in denyCidrs (boot, address change) and rolls only
+#                 when they moved. `show` lists the entries.
 #   public-ingress  converge the tunnel's Traefik entrypoint (suite366-public,
 #                 :8443, sets X-Suite366-Ingress: public) and publish
 #                 PUBLIC_INGRESS_PORT in update.env once it is live. `apply`
@@ -76,10 +86,18 @@
 #                     how the app knows this host accepts power requests
 #   host.json         written by `host-facts` — hostname, LAN interfaces and
 #                     their current addresses, the internal IP
+#   browser-egress.json
+#                     written by `browser-egress` — the entries in place, the
+#                     box's own addresses (always refused) and the outcome of
+#                     the last request; its PRESENCE is how the app knows this
+#                     host takes intranet requests
 #   check-requested   written by the app  — consumed, triggers `check`
 #   apply-requested   written by the app  — consumed, triggers `apply`
 #   shutdown-requested, reboot-requested
 #                     written by the app  — consumed, triggers `power …`
+#   browser-egress-requested
+#                     written by the app (JSON: the full list of entries) —
+#                     consumed, triggers `browser-egress consume-trigger`
 # The pod runs as uid/gid 1001 and k8s does NOT apply fsGroup to hostPath
 # volumes, so the dir is root:1001 mode 0770 (group-writable for triggers).
 #
@@ -226,6 +244,7 @@ STATE_JSON="$UPDATES_DIR/state.json"
 APPLY_JSON="$UPDATES_DIR/apply.json"
 POWER_JSON="$UPDATES_DIR/power.json"
 HOST_JSON="$UPDATES_DIR/host.json"
+BROWSER_EGRESS_JSON="$UPDATES_DIR/browser-egress.json"
 APP_GID=1001
 # Root-only working space, OUTSIDE the directory the pod can write. Every
 # file root publishes into $UPDATES_DIR is produced here and then renamed into
@@ -560,6 +579,711 @@ write_host_json() {
 do_host_facts() {
   write_host_json
   info "host facts published ($(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(", ".join(a for i in d["interfaces"] for a in i["ipv4"]) or "no LAN address")' "$HOST_JSON" 2>/dev/null || true))."
+}
+
+# --- browser-egress: intranet sites for the agents' browser (from the app) ------
+# The agents' browser leaves through its egress proxy only, and the proxy
+# refuses every private address: on a box with no Internet it reaches nothing.
+# An appliance administrator lists the intranet sites it may open (Appliance →
+# Agents' browser): the app drops `browser-egress-requested` in $UPDATES_DIR,
+# the .path unit runs `update.sh browser-egress consume-trigger`, and what is
+# accepted lands IN PLACE in values.yaml, in the three keys this command owns:
+#   browser.egress.allowHosts     the proxy's pinned entries (host=CIDR|CIDR,
+#                                 *.suffix=CIDR, bare CIDR)
+#   browser.egress.intranetCidrs  the networks the egress NetworkPolicy opens
+#   browser.egress.denyCidrs      THIS BOX's own addresses inside those networks
+# The pod is not trusted: the request is revalidated here, from scratch, and
+# only this side's verdict counts.
+#   - private IPv4 only (RFC 1918), /8 at the widest, never IPv6 (the chart's
+#     NetworkPolicy is IPv4);
+#   - never the cluster: nothing that overlaps browser.egress.neverCidrs, the
+#     pod and Service ranges or the node's address;
+#   - never the box: its own addresses and the networks of its local bridges
+#     (docker0, where the vLLM containers live) go to denyCidrs, so opening the
+#     LAN the box sits on does not hand the browser the instance itself seen
+#     from the LAN side. denyCidrs and not neverCidrs: the proxy refuses to
+#     start when an allowed network overlaps a "never" one, and the open LAN
+#     contains the box.
+# A refusal is written to browser-egress.json with a code and the rank of the
+# entry, never the offending value (the file is world-readable).
+BROWSER_EGRESS_MIN_CHART="${BROWSER_EGRESS_MIN_CHART:-0.12.0}"
+BROWSER_EGRESS_LOCK="$PRIVATE_DIR/browser-egress.lock"
+# Exit status of `refresh` when the box is busy: the refresh unit retries on it.
+BROWSER_EGRESS_BUSY_RC=75
+
+# The whole policy, in one place and in Python (ipaddress): what is accepted,
+# what the box reserves, how values.yaml is rewritten, what the app is told.
+#   plan VALUES [REQUEST]   validate REQUEST (or, without one, the entries
+#                           values.yaml already holds), recompute the three
+#                           keys and rewrite them when they differ. Prints six
+#                           lines: ok(0|1) changed(0|1) code entry message who.
+#   state VALUES OUT PREV [STATUS CODE ENTRY MESSAGE WHO]
+#                           write the app's state file to OUT; without a status
+#                           the `apply` record of PREV is kept. Exit 3 when the
+#                           box cannot take requests (no browser.egress block).
+#   show VALUES             the entries, one per line, for the operator.
+browser_egress_tool() { # browser_egress_tool plan|state|show ARGS…
+  IP_ADDR_JSON="$(ip -j addr show 2>/dev/null || echo '[]')" \
+  K3S_CONFIG="${K3S_CONFIG:-/etc/rancher/k3s/config.yaml}" \
+  NOW_UTC="$(now_utc)" \
+  python3 - "$@" <<'PY'
+import ipaddress, json, os, re, sys
+
+MAX_ENTRIES = 32
+MAX_CIDRS = 8
+MAX_REQUEST_BYTES = 65536
+PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+# Interfaces whose whole network is the box's own: bridges to local containers.
+LOCAL_BRIDGE = re.compile(r"^(docker|br-|virbr|lxc|veth|tun|tap)")
+LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+HOST_RE = re.compile(r"^(?:\*\.)?" + LABEL + r"(?:\." + LABEL + r")*$")
+CIDR_RE = re.compile(r"^(?:(?:0|[1-9][0-9]{0,2})\.){3}(?:0|[1-9][0-9]{0,2})/(?:0|[1-9][0-9]?)$")
+KEYS = ("allowHosts", "intranetCidrs", "denyCidrs")
+
+
+class Refused(Exception):
+    def __init__(self, code, message, entry=0):
+        Exception.__init__(self, message)
+        self.code, self.message, self.entry = code, message, entry
+
+
+# --- values.yaml, line by line: no YAML library is guaranteed on the box --------
+def read_lines(path):
+    lines = open(path, encoding="utf-8").read().split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def block(lines, start, indent):
+    """End (exclusive) of the mapping opened on line `start`, whose key sits at `indent`."""
+    j = start + 1
+    last = start + 1
+    while j < len(lines):
+        l = lines[j]
+        if l.strip() == "" or l.lstrip().startswith("#"):
+            j += 1
+            continue
+        if len(l) - len(l.lstrip(" ")) <= indent:
+            break
+        j += 1
+        last = j
+    return last
+
+
+def find_key(lines, start, end, indent, key):
+    pat = re.compile(r"^" + " " * indent + re.escape(key) + r":(\s|$)")
+    for i in range(start, end):
+        if pat.match(lines[i]):
+            return i
+    return None
+
+
+def scalar(line):
+    """The value of a `key: value` line: quotes and a trailing comment removed."""
+    m = re.match(r'^\s*[A-Za-z]+:\s*(?:"([^"]*)"|\'([^\']*)\'|([^#]*?))\s*(?:#.*)?$', line)
+    if not m:
+        return ""
+    return next((g for g in m.groups() if g is not None), "").strip()
+
+
+class Values:
+    def __init__(self, path):
+        self.path = path
+        self.lines = read_lines(path)
+        self.text = "\n".join(self.lines) + "\n"
+        self.browser = find_key(self.lines, 0, len(self.lines), 0, "browser")
+        self.enabled = False
+        self.egress = None
+        if self.browser is None:
+            return
+        bend = block(self.lines, self.browser, 0)
+        en = find_key(self.lines, self.browser + 1, bend, 2, "enabled")
+        self.enabled = en is not None and scalar(self.lines[en]) == "true"
+        self.egress = find_key(self.lines, self.browser + 1, bend, 2, "egress")
+
+    def egress_end(self):
+        return block(self.lines, self.egress, 2)
+
+    def get(self, key):
+        """A scalar under browser.egress, or None when the key (or the block) is absent."""
+        if self.egress is None:
+            return None
+        i = find_key(self.lines, self.egress + 1, self.egress_end(), 4, key)
+        return None if i is None else scalar(self.lines[i])
+
+    def get_list(self, key):
+        """A list under browser.egress, written inline ([a, b]) or as a block."""
+        if self.egress is None:
+            return None
+        i = find_key(self.lines, self.egress + 1, self.egress_end(), 4, key)
+        if i is None:
+            return None
+        inline = re.match(r"^\s*[A-Za-z]+:\s*\[(.*)\]\s*(?:#.*)?$", self.lines[i])
+        if inline:
+            items = inline.group(1).split(",")
+        else:
+            items = [re.sub(r"^\s*-\s*", "", l) for l in self.lines[i + 1:block(self.lines, i, 4)]
+                     if re.match(r"^\s*-\s", l)]
+        return [x for x in (re.sub(r"\s*#.*$", "", it).strip().strip("\"'") for it in items) if x]
+
+    def set(self, key, rendered):
+        """Replace `    key: …` (and whatever hangs under it), or add it to the block."""
+        line = "    " + key + ": " + rendered
+        i = find_key(self.lines, self.egress + 1, self.egress_end(), 4, key)
+        if i is None:
+            at = self.egress_end()
+            self.lines[at:at] = [line]
+        else:
+            self.lines[i:block(self.lines, i, 4)] = [line]
+
+    def save(self):
+        new = "\n".join(self.lines) + "\n"
+        if new == self.text:
+            return False
+        tmp = self.path + ".browser-egress.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(new)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+        return True
+
+
+# --- what the box keeps for itself ----------------------------------------------
+def distinct(nets):
+    """Sorted, without duplicates or networks another one already holds. Siblings are
+    NOT merged (two /16 stay two /16): what is written is what the admin typed."""
+    out = []
+    for n in sorted(set(nets), key=lambda n: (n.prefixlen, n)):
+        if not any(n.subnet_of(o) for o in out):
+            out.append(n)
+    return sorted(out)
+
+
+def v4_networks(text):
+    out = []
+    for part in (text or "").split(","):
+        part = part.strip()
+        if not part or ":" in part:
+            continue
+        try:
+            out.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            pass
+    return out
+
+
+def host_addresses():
+    try:
+        data = json.loads(os.environ.get("IP_ADDR_JSON") or "[]")
+    except ValueError:
+        data = []
+    rows = []
+    for iface in data if isinstance(data, list) else []:
+        name = str(iface.get("ifname", ""))
+        for a in iface.get("addr_info", []) or []:
+            if a.get("family") != "inet":
+                continue
+            try:
+                addr = ipaddress.ip_address(a.get("local", ""))
+                plen = int(a.get("prefixlen", 32))
+                net = ipaddress.ip_network("%s/%d" % (addr, plen), strict=False)
+            except (ValueError, TypeError):
+                continue
+            rows.append((name, addr, net))
+    return rows
+
+
+def reserved_networks(values):
+    """Never openable: browser.egress.neverCidrs, the cluster's ranges, the node."""
+    out = v4_networks(values.get("neverCidrs"))
+    cluster = {"cluster-cidr": "10.42.0.0/16", "service-cidr": "10.43.0.0/16"}
+    node_ip = ""
+    try:
+        for l in open(os.environ.get("K3S_CONFIG", ""), encoding="utf-8"):
+            m = re.match(r'^(node-ip|cluster-cidr|service-cidr):\s*"?([0-9a-fA-F.:/,]+)"?\s*$', l)
+            if not m:
+                continue
+            if m.group(1) == "node-ip":
+                node_ip = m.group(2)
+            else:
+                cluster[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    for text in cluster.values():
+        out.extend(v4_networks(text))
+    if node_ip:
+        out.extend(v4_networks(node_ip.split(",")[0] + "/32"))
+    for name, addr, _net in host_addresses():
+        if name in ("suite0", "cni0") or name.startswith("flannel"):
+            out.append(ipaddress.ip_network("%s/32" % addr))
+    return distinct(out)
+
+
+def box_networks(reserved):
+    """The box itself, as far as a private network could cover it."""
+    out = []
+    for name, addr, net in host_addresses():
+        mine = net if LOCAL_BRIDGE.match(name) else ipaddress.ip_network("%s/32" % addr)
+        if not any(mine.subnet_of(p) for p in PRIVATE):
+            continue
+        if any(mine.subnet_of(r) for r in reserved):
+            continue
+        out.append(mine)
+    return distinct(out)
+
+
+# --- the entries ------------------------------------------------------------------
+def parse_host(raw, rank):
+    host = raw.strip().lower().rstrip(".")
+    bare = host[2:] if host.startswith("*.") else host
+    last = bare.rsplit(".", 1)[-1]
+    # A last label that reads as a number (digits, or 0x…) makes the whole name
+    # an IPv4 address to the proxy's URL parser, which then refuses to start.
+    if (len(host) > 253 or not HOST_RE.match(host) or last.isdigit() or re.match(r"^0x[0-9a-f]*$", last)
+            or bare == "localhost" or bare.endswith(".localhost")):
+        raise Refused("invalid_host", "entry %d: not a host name (RFC 1123, or *.suffix)" % rank, rank)
+    for label in bare.split("."):
+        if label.startswith("xn--"):
+            try:
+                label[4:].encode("ascii").decode("punycode")
+            except (UnicodeError, ValueError):
+                raise Refused("invalid_host", "entry %d: not a host name (invalid internationalised label)" % rank, rank)
+    return host
+
+
+def parse_cidr(raw, rank, reserved, box):
+    text = raw.strip()
+    if not CIDR_RE.match(text):
+        raise Refused("invalid_cidr", "entry %d: not an IPv4 network (a.b.c.d/prefix)" % rank, rank)
+    try:
+        net = ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        raise Refused("invalid_cidr", "entry %d: not an IPv4 network (a.b.c.d/prefix)" % rank, rank)
+    if net.prefixlen < 8:
+        raise Refused("cidr_too_wide", "entry %d: a network wider than /8 is refused" % rank, rank)
+    if not any(net.subnet_of(p) for p in PRIVATE):
+        raise Refused("cidr_not_private", "entry %d: only private networks (RFC 1918) can be opened" % rank, rank)
+    if any(net.overlaps(r) for r in reserved):
+        raise Refused("cidr_reserved", "entry %d: the network overlaps the box's own ranges (cluster or node)" % rank, rank)
+    if box is not None and any(net.subnet_of(b) for b in box):
+        raise Refused("cidr_reserved", "entry %d: the network is the box itself" % rank, rank)
+    return net
+
+
+def canonical(raw_entries, reserved, box):
+    """[(host or "", [network, …])] — hosts merged, one bare network per entry."""
+    hosts, order, bare = {}, [], []
+    for rank, e in enumerate(raw_entries, 1):
+        if not isinstance(e, dict) or set(e) - {"host", "cidrs"}:
+            raise Refused("invalid_request", "entry %d: unexpected shape" % rank, rank)
+        host, cidrs = e.get("host"), e.get("cidrs")
+        if host is not None and not isinstance(host, str):
+            raise Refused("invalid_host", "entry %d: not a host name" % rank, rank)
+        if not isinstance(cidrs, list) or not cidrs or not all(isinstance(c, str) for c in cidrs):
+            raise Refused("invalid_cidr", "entry %d: at least one network is required" % rank, rank)
+        if len(cidrs) > MAX_CIDRS:
+            raise Refused("invalid_cidr", "entry %d: more than %d networks" % (rank, MAX_CIDRS), rank)
+        nets = [parse_cidr(c, rank, reserved, box) for c in cidrs]
+        if host is None or host.strip() == "":
+            bare.extend(nets)
+            continue
+        name = parse_host(host, rank)
+        if name not in hosts:
+            hosts[name] = []
+            order.append(name)
+        hosts[name].extend(nets)
+    out = [(name, sorted(set(hosts[name]))) for name in order]
+    seen = set()
+    for net in bare:
+        if net not in seen:
+            seen.add(net)
+            out.append(("", [net]))
+    if len(out) > MAX_ENTRIES:
+        raise Refused("too_many_entries", "more than %d entries" % MAX_ENTRIES)
+    return out
+
+
+def entries_of_allow_hosts(text):
+    """browser.egress.allowHosts -> the request shape, unvalidated."""
+    out = []
+    for part in (text or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" in part:
+            host, cidrs = part.split("=", 1)
+            out.append({"host": host.strip(), "cidrs": [c.strip() for c in cidrs.split("|") if c.strip()]})
+        else:
+            out.append({"cidrs": [part]})
+    return out
+
+
+def read_request(path):
+    try:
+        raw = open(path, "rb").read(MAX_REQUEST_BYTES + 1)
+    except OSError:
+        raise Refused("invalid_request", "the request could not be read")
+    if len(raw) > MAX_REQUEST_BYTES:
+        raise Refused("invalid_request", "the request is too large")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise Refused("invalid_request", "the request is not JSON")
+    if not isinstance(data, dict) or data.get("schema") != 1 or isinstance(data.get("schema"), bool):
+        raise Refused("invalid_request", "unknown request schema")
+    if not isinstance(data.get("entries"), list):
+        raise Refused("invalid_request", "the request has no list of entries")
+    if len(data["entries"]) > MAX_ENTRIES:
+        raise Refused("too_many_entries", "more than %d entries" % MAX_ENTRIES)
+    return data
+
+
+def who_of(data):
+    who = data.get("requested_by") if isinstance(data, dict) else ""
+    who = who if isinstance(who, str) else ""
+    return re.sub(r"[^\x20-\x7e]", "", who)[:200]
+
+
+def as_json(entries):
+    out = []
+    for host, nets in entries:
+        e = {"host": host} if host else {}
+        e["cidrs"] = [str(n) for n in nets]
+        out.append(e)
+    return out
+
+
+# --- plan ---------------------------------------------------------------------------
+def plan(values_path, request_path):
+    who = ""
+    try:
+        values = Values(values_path)
+        if values.browser is None or not values.enabled:
+            raise Refused("browser_disabled", "the agents' browser is not enabled on this box")
+        if values.egress is None or not values.get("neverCidrs"):
+            raise Refused("chart_too_old", "values.yaml has no browser.egress block yet: apply the pending update first")
+        reserved = reserved_networks(values)
+        box = box_networks(reserved)
+        if request_path:
+            data = read_request(request_path)
+            who = who_of(data)
+            entries = canonical(data["entries"], reserved, box)
+        else:
+            # A refresh: the entries already in place. An address the box took
+            # since (DHCP) may now sit inside one of them; it is denied below,
+            # not refused.
+            entries = canonical(entries_of_allow_hosts(values.get("allowHosts")), reserved, None)
+        allow = ",".join((host + "=" + "|".join(str(n) for n in nets)) if host else str(nets[0])
+                         for host, nets in entries)
+        intranet = distinct(n for _h, nets in entries for n in nets)
+        deny = [b for b in box if any(b.overlaps(n) for n in intranet)]
+        want = {
+            "allowHosts": '"' + allow + '"',
+            "intranetCidrs": "[" + ", ".join('"%s"' % n for n in intranet) + "]",
+            "denyCidrs": '"' + ",".join(str(n) for n in deny) + '"',
+        }
+        # An absent key and an empty one are the same thing to the chart.
+        same = ((values.get("allowHosts") or "") == allow
+                and (values.get_list("intranetCidrs") or []) == [str(n) for n in intranet]
+                and (values.get("denyCidrs") or "") == ",".join(str(n) for n in deny))
+        changed = False
+        if not same:
+            for key in KEYS:
+                values.set(key, want[key])
+            changed = values.save()
+        print("1\n%d\n\n0\n%d entr%s\n%s" % (1 if changed else 0, len(entries), "y" if len(entries) == 1 else "ies", who))
+    except Refused as r:
+        print("0\n0\n%s\n%d\n%s\n%s" % (r.code, r.entry, r.message, who))
+    return 0
+
+
+# --- state --------------------------------------------------------------------------
+def state(values_path, out_path, prev_path, result):
+    values = Values(values_path)
+    if values.browser is None or not values.enabled or values.egress is None or not values.get("neverCidrs"):
+        return 3
+    reserved = reserved_networks(values)
+    now = os.environ.get("NOW_UTC", "")
+    apply = {"status": "idle", "code": "", "entry": 0, "message": "", "requested_by": "", "updated_at": now}
+    if result:
+        status, code, entry, message, who = (result + ["", "", "", ""])[:5]
+        apply = {"status": status, "code": code, "entry": int(entry or 0), "message": message,
+                 "requested_by": who, "updated_at": now}
+    elif prev_path:
+        try:
+            prev = json.load(open(prev_path, encoding="utf-8")).get("apply")
+            if isinstance(prev, dict) and isinstance(prev.get("status"), str):
+                apply = prev
+        except (OSError, ValueError, AttributeError):
+            pass
+    doc = {
+        "schema": 1,
+        "entries": entries_of_allow_hosts(values.get("allowHosts")),
+        "box_addresses": [str(n) for n in box_networks(reserved)],
+        "reserved_cidrs": [str(n) for n in reserved],
+        "apply": apply,
+        "updated_at": now,
+    }
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps(doc, indent=2) + "\n")
+    return 0
+
+
+def show(values_path):
+    values = Values(values_path)
+    entries = entries_of_allow_hosts(values.get("allowHosts"))
+    for e in entries:
+        print("%-40s %s" % (e.get("host") or "(any name, or by address)", " ".join(e["cidrs"])))
+    if not entries:
+        print("no intranet site is open to the agents' browser.")
+    return 0
+
+
+cmd, args = sys.argv[1], sys.argv[2:]
+if cmd == "plan":
+    sys.exit(plan(args[0], args[1] if len(args) > 1 else ""))
+if cmd == "state":
+    sys.exit(state(args[0], args[1], args[2], args[3:]))
+if cmd == "show":
+    sys.exit(show(args[0]))
+sys.exit(2)
+PY
+}
+
+# browser-egress.json, the app's side of the bridge. Its PRESENCE is the app's
+# cue that this host takes requests (the page does not exist without it), so it
+# is only published on a box that can honour one — the agents' browser on and
+# the browser.egress block converged into values.yaml — and withdrawn otherwise.
+write_browser_egress_json() { # write_browser_egress_json [STATUS CODE ENTRY MESSAGE WHO] — no argument keeps the last result
+  have python3 || return 0
+  [[ -f "$DATA_DIR/values.yaml" ]] || return 0
+  ensure_updates_dir
+  local tmp prev="" rc=0
+  tmp="$(private_tmp browser-egress.json)"
+  if published_ok "$BROWSER_EGRESS_JSON"; then prev="$BROWSER_EGRESS_JSON"; fi
+  browser_egress_tool state "$DATA_DIR/values.yaml" "$tmp" "$prev" "$@" || rc=$?
+  if [[ "$rc" == 0 && -s "$tmp" ]]; then
+    publish_file "$tmp" "$BROWSER_EGRESS_JSON"
+    return 0
+  fi
+  rm -f "$tmp"
+  if [[ "$rc" == 3 ]]; then
+    rm -f "$BROWSER_EGRESS_JSON"
+  else
+    warn "browser-egress: the state file could not be written."
+  fi
+  return 0
+}
+
+# The deployed chart, rebuilt from Helm's own release record (the Secret that
+# makes `helm rollback` possible): the roll below then needs no registry. This
+# is the box the feature exists for — one with no Internet, where
+# `helm upgrade oci://…` cannot fetch anything. Prints the chart directory.
+browser_egress_release_chart() { # browser_egress_release_chart CHART_VERSION -> DIR (1 when it cannot be rebuilt)
+  local want="$1" dir rev
+  rev="$(helm list -n "$NAMESPACE" --filter "^${RELEASE}$" -o json 2>/dev/null \
+    | sed -n 's/.*"revision":"\{0,1\}\([0-9][0-9]*\)"\{0,1\}.*/\1/p' | head -1 || true)"
+  [[ -n "$rev" ]] || return 1
+  dir="$(mktemp -d "$PRIVATE_DIR/browser-egress-chart.XXXXXX")" || return 1
+  if kc -n "$NAMESPACE" get secret "sh.helm.release.v1.$RELEASE.v$rev" -o 'jsonpath={.data.release}' 2>/dev/null \
+     | WANT_VERSION="$want" python3 -c '
+import base64, gzip, json, os, sys
+rel = json.loads(gzip.decompress(base64.b64decode(base64.b64decode(sys.stdin.read()))))
+chart = rel["chart"]
+meta = chart["metadata"]
+if meta.get("version") != os.environ["WANT_VERSION"] or chart.get("dependencies"):
+    sys.exit(1)
+root = os.path.realpath(sys.argv[1])
+def put(name, data):
+    path = os.path.realpath(os.path.join(root, name))
+    if not path.startswith(root + os.sep):
+        sys.exit(1)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+put("Chart.yaml", json.dumps(meta).encode())
+put("values.yaml", json.dumps(chart.get("values") or dict()).encode())
+if chart.get("schema"):
+    put("values.schema.json", base64.b64decode(chart["schema"]))
+for f in (chart.get("templates") or []) + (chart.get("files") or []):
+    put(f["name"], base64.b64decode(f["data"]))
+' "$dir" 2>/dev/null && [[ -s "$dir/Chart.yaml" ]]; then
+    printf '%s\n' "$dir"
+    return 0
+  fi
+  rm -rf "$dir"
+  return 1
+}
+
+# One helm roll on the values.yaml just rewritten. --atomic: on failure Helm
+# puts the previous release back, and the previous values.yaml comes back with
+# it — a proxy that does not start on the new lists must not stay deployed.
+browser_egress_roll() { # browser_egress_roll CHART_VERSION BACKUP -> 0 rolled, 1 failed and put back
+  local vals="$DATA_DIR/values.yaml" backup="$2" chart_dir="" rc=0
+  local -a chart_args=( "$CHART_REF" --version "$1" )
+  if chart_dir="$(browser_egress_release_chart "$1")"; then
+    chart_args=( "$chart_dir" )
+  else
+    chart_dir=""
+    info "browser-egress: chart not rebuilt from the release record — fetching $CHART_REF $1"
+  fi
+  helm upgrade "$RELEASE" "${chart_args[@]}" -n "$NAMESPACE" -f "$vals" \
+    --atomic --wait --timeout 5m >/dev/null || rc=1
+  if [[ "$rc" != 0 ]]; then
+    warn "browser-egress: helm upgrade failed and was rolled back — previous values.yaml restored (check: sudo helm history $RELEASE -n $NAMESPACE)."
+    cp -f "$backup" "$vals" && chmod 0600 "$vals"
+  fi
+  [[ -z "$chart_dir" ]] || rm -rf "$chart_dir"
+  return "$rc"
+}
+
+# An update being applied or a model being switched also rolls the release (or
+# is about to): two helm upgrades on one release fail each other.
+browser_egress_busy() {
+  if published_ok "$APPLY_JSON" && grep -q '"status": *"running"' "$APPLY_JSON" 2>/dev/null; then return 0; fi
+  local llm="$DATA_DIR/llm-state/state.json"
+  if [[ -f "$llm" && ! -L "$llm" ]] && grep -q '"switch": *{"status": *"running"' "$llm" 2>/dev/null; then return 0; fi
+  return 1
+}
+
+do_browser_egress() { # do_browser_egress consume-trigger | refresh | show
+  local action="${1:-}" vals="$DATA_DIR/values.yaml" trigger="$UPDATES_DIR/browser-egress-requested"
+  local moved="" req="" backup="" ok="" changed="" code="" entry="" msg="" who="" has_request=0
+  case "$action" in
+    consume-trigger|refresh) ;;
+    show)
+      [[ -f "$vals" ]] || die "no $vals — is Suite 366 installed?"
+      browser_egress_tool show "$vals"; return 0 ;;
+    *) die "usage: update.sh browser-egress consume-trigger | refresh | show" ;;
+  esac
+  ensure_updates_dir
+
+  # The trigger goes FIRST, whatever happens next: a request that cannot be
+  # served must not stay there re-firing the .path unit.
+  if [[ "$action" == consume-trigger ]]; then
+    [[ -e "$trigger" || -L "$trigger" ]] || { info "browser-egress: no request pending."; return 0; }
+    has_request=1
+    if ! trigger_ok "$trigger"; then
+      write_browser_egress_json error invalid_request 0 "the request file was refused (not a plain file from the app)" ""
+      return 0
+    fi
+    # Out of the pod's reach first, then read ONCE into a file only root ever
+    # held, then gone — before anything is decided on it. The pod can still
+    # write to a file it owns after the rename; it cannot touch the copy.
+    moved="$(mktemp -u "$PRIVATE_DIR/browser-egress-moved.XXXXXX")"
+    req="$(mktemp "$PRIVATE_DIR/browser-egress-request.XXXXXX")"
+    if ! mv -fT "$trigger" "$moved" 2>/dev/null || [[ -L "$moved" || ! -f "$moved" ]]; then
+      rm -f "$moved" "$req" "$trigger"
+      warn "browser-egress: the request changed under us — refused."
+      logger -t suite366-update "browser-egress: request refused (not a regular file once moved)" 2>/dev/null || true
+      write_browser_egress_json error invalid_request 0 "the request file was refused (not a plain file from the app)" ""
+      return 0
+    fi
+    head -c 65537 -- "$moved" > "$req" 2>/dev/null || true
+    rm -f "$moved"
+    info "trigger browser-egress-requested consumed"
+  fi
+  if ! have python3 || [[ ! -f "$vals" ]]; then
+    [[ -z "$req" ]] || rm -f "$req"
+    die "browser-egress: python3 and $vals are required."
+  fi
+
+  # One at a time, and never across an update or a model switch.
+  exec 9>"$BROWSER_EGRESS_LOCK"
+  if ! flock -n 9 || browser_egress_busy; then
+    [[ -z "$req" ]] || rm -f "$req"
+    warn "browser-egress: the box is busy (an update, a model switch or another request is running)."
+    if [[ "$has_request" == 1 ]]; then
+      write_browser_egress_json error busy 0 "an update or a model switch is running on the box: try again when it is over" ""
+      return 0
+    fi
+    return "$BROWSER_EGRESS_BUSY_RC"
+  fi
+
+  if [[ "$has_request" == 1 ]]; then
+    require_cluster_tools
+    read_current_state
+    if [[ -z "${cur_chart:-}" ]]; then
+      rm -f "$req"
+      write_browser_egress_json error apply_failed 0 "the installed chart version could not be read (is the cluster up?)" ""
+      return 0
+    fi
+    if ver_gt "$BROWSER_EGRESS_MIN_CHART" "$cur_chart"; then
+      rm -f "$req"
+      write_browser_egress_json error chart_too_old 0 "chart $cur_chart cannot open an intranet (needs $BROWSER_EGRESS_MIN_CHART): apply the pending update first" ""
+      return 0
+    fi
+  fi
+
+  backup="$(mktemp "$PRIVATE_DIR/values.browser-egress.XXXXXX")"
+  cp -f "$vals" "$backup"
+  { IFS= read -r ok; IFS= read -r changed; IFS= read -r code; IFS= read -r entry; IFS= read -r msg; IFS= read -r who; } \
+    < <(browser_egress_tool plan "$vals" "$req") || true
+  [[ -z "$req" ]] || rm -f "$req"
+
+  if [[ "$ok" != 1 ]]; then
+    rm -f "$backup"
+    if [[ "$has_request" == 1 ]]; then
+      warn "browser-egress: request refused (${code:-invalid_request}): ${msg:-unreadable}"
+      logger -t suite366-update "browser-egress: request refused (${code:-invalid_request})${who:+ (by: $who)}" 2>/dev/null || true
+      write_browser_egress_json error "${code:-invalid_request}" "${entry:-0}" "${msg:-the request could not be evaluated}" "$who"
+    else
+      # Nothing to refresh on a box without the block, or whose entries were
+      # edited by hand into something this command would not have written.
+      [[ "$code" == browser_disabled || "$code" == chart_too_old ]] \
+        || warn "browser-egress: the entries in values.yaml are not valid (${code:-?}) — left as they are."
+      write_browser_egress_json
+    fi
+    return 0
+  fi
+
+  if [[ "$changed" != 1 ]]; then
+    rm -f "$backup"
+    if [[ "$has_request" == 1 ]]; then
+      info "browser-egress: nothing to change ($msg)."
+      write_browser_egress_json success "" 0 "$msg, already in place" "$who"
+    else
+      write_browser_egress_json
+    fi
+    return 0
+  fi
+
+  if [[ "$has_request" != 1 ]]; then
+    # A refresh that found the box's addresses moved: same roll, same guards.
+    require_cluster_tools
+    read_current_state
+    if [[ -z "${cur_chart:-}" ]] || ver_gt "$BROWSER_EGRESS_MIN_CHART" "$cur_chart"; then
+      cp -f "$backup" "$vals" && chmod 0600 "$vals"; rm -f "$backup"
+      warn "browser-egress: chart ${cur_chart:-unreadable} — the refreshed lists were not applied."
+      # A cluster that is not up yet (boot) is worth another try; an old chart is not.
+      [[ -n "${cur_chart:-}" ]] || return "$BROWSER_EGRESS_BUSY_RC"
+      return 0
+    fi
+  fi
+
+  log "Agents' browser: applying the intranet sites ($msg)${who:+ — requested by $who}"
+  logger -t suite366-update "browser-egress: applying $msg${who:+ (by: $who)}" 2>/dev/null || true
+  [[ "$has_request" != 1 ]] || write_browser_egress_json running "" 0 "applying: $msg" "$who"
+  if browser_egress_roll "$cur_chart" "$backup"; then
+    rm -f "$backup"
+    if [[ "$has_request" == 1 ]]; then
+      write_browser_egress_json success "" 0 "$msg applied" "$who"
+    else
+      write_browser_egress_json
+    fi
+    log "Agents' browser: intranet sites applied ($msg)."
+  else
+    rm -f "$backup"
+    logger -t suite366-update "browser-egress: apply failed, previous configuration restored" 2>/dev/null || true
+    if [[ "$has_request" == 1 ]]; then
+      write_browser_egress_json error apply_failed 0 "the release could not be rolled; the previous configuration is back (journalctl -t suite366-update on the box)" "$who"
+    else
+      write_browser_egress_json
+      return 1
+    fi
+  fi
+  return 0
 }
 
 # --- Current state on this box ------------------------------------------------
@@ -1343,6 +2067,41 @@ if app_version and not any(re.match(r"^browser:", l) for l in lines):
         lines.pop()
     lines.extend(block)
     added += 1
+# browser.egress: the sub-block, when an ENABLED browser block has none. The
+# chart's default neverCidrs is every private range, under which no intranet
+# can ever be opened; a box narrows it to what must never open here — the pod
+# and Service ranges and the node. That alone opens nothing: a private address
+# still needs an allowHosts entry (the proxy) and an intranetCidrs network (the
+# NetworkPolicy), both written by `update.sh browser-egress` only. Not added
+# without the node's address: the proxy refuses to start when neverCidrs does
+# not cover it. Present = left alone.
+bi, bj = region("browser")
+if bi is not None and any(re.match(r"^  enabled:\s*true\b", l) for l in lines[bi:bj]) \
+        and not any(re.match(r"^  egress:", l) for l in lines[bi:bj]):
+    k3s = {"node-ip": "", "cluster-cidr": "10.42.0.0/16", "service-cidr": "10.43.0.0/16"}
+    try:
+        for l in open(os.environ.get("K3S_CONFIG", "/etc/rancher/k3s/config.yaml"), encoding="utf-8"):
+            m = re.match(r'^(node-ip|cluster-cidr|service-cidr):\s*"?([0-9./]+)"?\s*$', l)
+            if m:
+                k3s[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    if k3s["node-ip"]:
+        at = bi + 1
+        for k in range(bi + 1, bj):
+            if lines[k].startswith("  "):
+                at = k + 1
+        lines[at:at] = [
+            "  # Egress proxy (chart drive >= 0.12.0), added by update.sh. neverCidrs: the",
+            "  # cluster and the node, never openable. The three other keys belong to",
+            "  # `update.sh browser-egress` (Appliance -> Agents' browser in the app).",
+            "  egress:",
+            '    neverCidrs: "%s,%s,%s/32"' % (k3s["cluster-cidr"], k3s["service-cidr"], k3s["node-ip"]),
+            '    allowHosts: ""',
+            "    intranetCidrs: []",
+            '    denyCidrs: ""',
+        ]
+        added += 1
 # Deliberately NOT converged here: `config.APPLIANCE_ADMIN_EMAIL` and
 # `config.APPLIANCE_CLAIM_LAN_ONLY` (both only gate the FIRST organisation of a
 # virgin box — every box that runs this has one already, and adding either
@@ -1903,12 +2662,63 @@ ExecStart=$DATA_DIR/update.sh host-facts
 [Install]
 WantedBy=multi-user.target
 EOF
+  # The agents' browser and the intranet: one .path + one one-shot for the
+  # request the app drops, and a refresh that recomputes the box's own
+  # addresses in browser.egress.denyCidrs — at boot, and from the dispatcher
+  # hook below when an address changes (a box that took a new DHCP lease must
+  # deny its NEW address inside an open network). ExecStopPost: same reason as
+  # the power units, but only when the run failed — a request dropped while a
+  # successful run was ending must stay for the next one. The refresh exits 75
+  # when the box is busy or the cluster is not up yet: systemd tries again.
+  cat > "$SYSTEMD_DIR/suite366-browser-egress.service" <<EOF
+[Unit]
+Description=Suite 366 — apply the intranet sites of the agents' browser (triggered from the app UI)
+
+[Service]
+Type=oneshot
+EnvironmentFile=-$DATA_DIR/update.env
+ExecStart=$DATA_DIR/update.sh browser-egress consume-trigger
+ExecStopPost=-/bin/sh -c '[ "\$SERVICE_RESULT" = success ] || rm -f $UPDATES_DIR/browser-egress-requested'
+EOF
+  cat > "$SYSTEMD_DIR/suite366-browser-egress.path" <<EOF
+[Unit]
+Description=Suite 366 — watch for intranet-site requests for the agents' browser
+
+[Path]
+PathExists=$UPDATES_DIR/browser-egress-requested
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat > "$SYSTEMD_DIR/suite366-browser-egress-refresh.service" <<EOF
+[Unit]
+Description=Suite 366 — keep the box's own addresses out of the agents' browser's intranet
+After=network-online.target k3s.service
+Wants=network-online.target
+StartLimitIntervalSec=3600
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+EnvironmentFile=-$DATA_DIR/update.env
+ExecStart=$DATA_DIR/update.sh browser-egress refresh
+Restart=on-failure
+RestartSec=120
+
+[Install]
+WantedBy=multi-user.target
+EOF
   if [[ -d "$NM_DISPATCHER_DIR" ]]; then
     cat > "$NM_DISPATCHER_DIR/90-suite366-host-facts" <<EOF
 #!/bin/sh
-# Suite 366 — refresh host.json (the app's "reach me at …") on address changes.
+# Suite 366 — on address changes: refresh host.json (the app's "reach me at …")
+# and the box's own addresses in the agents' browser's deny list (a separate
+# unit: it may roll the release, never from inside the dispatcher).
 case "\$2" in
-  up|down|dhcp4-change|dhcp6-change|connectivity-change) exec $DATA_DIR/update.sh host-facts >/dev/null 2>&1 ;;
+  up|down|dhcp4-change|dhcp6-change|connectivity-change)
+    $DATA_DIR/update.sh host-facts >/dev/null 2>&1
+    systemctl start --no-block suite366-browser-egress-refresh.service >/dev/null 2>&1
+    ;;
 esac
 exit 0
 EOF
@@ -1918,13 +2728,18 @@ EOF
   systemctl daemon-reload
   systemctl enable --now suite366-update-apply.path suite366-update-check.path \
       suite366-power-shutdown.path suite366-power-reboot.path suite366-power-booted.service \
-      suite366-host-facts.service >/dev/null 2>&1 \
+      suite366-host-facts.service suite366-browser-egress.path >/dev/null 2>&1 \
     || warn "could not enable trigger path units (systemd offline?)."
+  # Enabled for the next boots, and started now WITHOUT waiting: it may roll
+  # the release, and install-units also runs at the end of an apply.
+  systemctl enable suite366-browser-egress-refresh.service >/dev/null 2>&1 || true
+  systemctl start --no-block suite366-browser-egress-refresh.service >/dev/null 2>&1 || true
   # Belt and braces for a systemd that could not start the booted unit (or a
   # stub): the app must find power.json after install-units, whatever happened.
   published_ok "$POWER_JSON" || write_power_json idle
   write_host_json
-  info "App-trigger units armed (watching $UPDATES_DIR; power requests included; host facts published)."
+  write_browser_egress_json
+  info "App-trigger units armed (watching $UPDATES_DIR; power requests included; intranet requests for the agents' browser too; host facts published)."
 }
 
 # --- self-update ----------------------------------------------------------------
@@ -3059,6 +3874,9 @@ case "$MODE" in
   host-facts)
     do_host_facts
     ;;
+  browser-egress)
+    do_browser_egress "${2:-}"
+    ;;
   public-ingress)
     # What check/apply already do, on its own: for suite366-fleet, which wants
     # the entrypoint (and PUBLIC_INGRESS_PORT) before it re-points frpc.
@@ -3066,6 +3884,6 @@ case "$MODE" in
     converge_public_ingress_env
     ;;
   *)
-    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | public-ingress)"
+    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | browser-egress consume-trigger|refresh|show | public-ingress)"
     ;;
 esac

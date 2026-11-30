@@ -496,3 +496,16 @@ browser:
     # The Kubernetes API after the DNAT of the `kubernetes` Service: the node
     # IP, i.e. the stable internal IP k3s is pinned to (lib/k3s.sh node-ip).
     apiserverCidrs: ["@SUITE_IP@/32"]
+  # Egress proxy, the runners' only way out (chart drive >= 0.12.0). By default
+  # it refuses every private address. neverCidrs is what can NEVER be opened:
+  # the pod and Service ranges and the node — narrower than the chart's default
+  # (every private range), so that an intranet CAN be opened; on its own it
+  # opens nothing. The three other keys are written by `update.sh
+  # browser-egress` from the app (Appliance -> Agents' browser), which
+  # revalidates every entry and keeps this box's own addresses in denyCidrs:
+  # do not edit them by hand.
+  egress:
+    neverCidrs: "10.42.0.0/16,10.43.0.0/16,@SUITE_IP@/32"
+    allowHosts: ""
+    intranetCidrs: []
+    denyCidrs: ""
