@@ -88,6 +88,11 @@ jobs:
       # boot — and power.json present, or the app offers a button nothing honours.
       - name: Power (shutdown / reboot from the app) self-test
         run: ./tools/test-power.sh
+      # The progress bar of an update: the steps apply.json announces are the
+      # ones the run takes, the step in progress is the one the app names, and a
+      # failure lands on the step it happened in.
+      - name: Apply steps (progress of an update in the app) self-test
+        run: ./tools/test-apply-steps.sh
       # host.json: the box's hostname and LAN addresses for the app's overview —
       # the right interfaces, first the default-route one, never the plumbing.
       - name: Host facts (LAN addresses for the app) self-test

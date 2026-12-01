@@ -80,7 +80,10 @@
 # App <-> host bridge ($DATA_DIR/updates, hostPath-mounted into drive-app at
 # /appliance-update — see values.yaml `extraVolumes`):
 #   state.json        written by `check`  — versions, diff summary, notes
-#   apply.json        written by `apply`  — idle|running|success|error + msg
+#   apply.json        written by `apply`  — idle|running|success|error + msg,
+#                     and the steps of the run (`steps`: id, English label,
+#                     pending|running|done|warning|skipped|error; `step`: the
+#                     one in progress) for the app's progress bar
 #   power.json        written by `power`  — idle|shutting_down|rebooting + who
 #                     asked, when, and when the box was back; its PRESENCE is
 #                     how the app knows this host accepts power requests
@@ -444,19 +447,113 @@ EOF
 }
 
 APPLY_STARTED_AT=""
+# The plan of an apply, for the app's progress bar (apply.json schema 2): the
+# steps this run goes through, decided once from the diffs, and where it
+# stands. Three parallel arrays: ids, English labels (what an app older than a
+# step shows for it — the app translates the ids it knows), states
+# (pending | running | done | warning | skipped | error).
+APPLY_STEP_IDS=(); APPLY_STEP_LABELS=(); APPLY_STEP_STATES=()
+APPLY_STEP=""; APPLY_STEP_STARTED_AT=""; APPLY_STEP_WARNED=0; APPLY_MESSAGE=""
+apply_step_label() { # apply_step_label ID -> English label
+  case "$1" in
+    images)  printf 'Loading the package images' ;;
+    prepare) printf 'Preparing' ;;
+    app)     printf 'Updating the application' ;;
+    health)  printf 'Starting the services' ;;
+    llm)     printf 'Updating the AI engine' ;;
+    finish)  printf 'Finishing' ;;
+    *)       printf '%s' "$1" ;;
+  esac
+}
+apply_plan() { # apply_plan ID… — the steps of this run, all pending
+  local id
+  APPLY_STEP_IDS=(); APPLY_STEP_LABELS=(); APPLY_STEP_STATES=()
+  APPLY_STEP=""; APPLY_STEP_STARTED_AT=""; APPLY_STEP_WARNED=0
+  for id in "$@"; do
+    APPLY_STEP_IDS+=("$id"); APPLY_STEP_LABELS+=("$(apply_step_label "$id")"); APPLY_STEP_STATES+=(pending)
+  done
+}
+# What the diffs say this apply will do. `images` only from a USB package (the
+# archives are loaded before anything else), `app` only when the release rolls,
+# `llm` only when the vLLM host side moves.
+apply_plan_from_diffs() {
+  local ids=()
+  if [[ "${UPDATE_SOURCE:-none}" == "usb" ]]; then ids+=(images); fi
+  ids+=(prepare)
+  if [[ "${chart_diff:-0}" == 1 || "${app_diff:-0}" == 1 || "${values_diff:-0}" == 1 ]]; then ids+=(app); fi
+  ids+=(health)
+  if [[ "${host_diff:-0}" == 1 || "${vllm_diff:-0}" == 1 ]]; then ids+=(llm); fi
+  ids+=(finish)
+  apply_plan "${ids[@]}"
+}
+# The step in progress did what it had to, with something an operator should
+# look at (a deployment not Available, a convergence that reported errors): it
+# closes as `warning`, not `done`. The update itself goes on.
+apply_step_warn() { APPLY_STEP_WARNED=1; }
+apply_step_close() { # apply_step_close [STATE] — the running step ends (done, or warning when it was flagged)
+  local i state="${1:-done}"
+  if [[ "$state" == "done" && "$APPLY_STEP_WARNED" == 1 ]]; then state=warning; fi
+  for i in "${!APPLY_STEP_IDS[@]}"; do
+    if [[ "${APPLY_STEP_STATES[$i]}" == running ]]; then APPLY_STEP_STATES[i]="$state"; fi
+  done
+  APPLY_STEP=""; APPLY_STEP_STARTED_AT=""; APPLY_STEP_WARNED=0
+}
+# The run enters a step: the one that was running is closed, the planned ones
+# it passed over are `skipped` (the host layer that could not be fetched leaves
+# nothing to converge). A step the plan did not have — the diffs said it would
+# not be needed, the run found otherwise — is inserted where the run stands,
+# never after the steps still to come.
+apply_step() { # apply_step ID
+  local id="$1" i at=-1
+  apply_step_close
+  for i in "${!APPLY_STEP_IDS[@]}"; do
+    if [[ "${APPLY_STEP_IDS[$i]}" == "$id" ]]; then at=$i; fi
+  done
+  if (( at < 0 )); then
+    at=${#APPLY_STEP_IDS[@]}
+    for i in "${!APPLY_STEP_IDS[@]}"; do
+      if [[ "${APPLY_STEP_STATES[$i]}" == pending ]]; then at=$i; break; fi
+    done
+    APPLY_STEP_IDS=("${APPLY_STEP_IDS[@]:0:at}" "$id" "${APPLY_STEP_IDS[@]:at}")
+    APPLY_STEP_LABELS=("${APPLY_STEP_LABELS[@]:0:at}" "$(apply_step_label "$id")" "${APPLY_STEP_LABELS[@]:at}")
+    APPLY_STEP_STATES=("${APPLY_STEP_STATES[@]:0:at}" pending "${APPLY_STEP_STATES[@]:at}")
+  fi
+  for i in "${!APPLY_STEP_IDS[@]}"; do
+    if (( i < at )) && [[ "${APPLY_STEP_STATES[$i]}" == pending ]]; then APPLY_STEP_STATES[i]=skipped; fi
+  done
+  APPLY_STEP_STATES[at]=running
+  APPLY_STEP="$id"; APPLY_STEP_STARTED_AT="$(now_utc)"
+  write_apply_json running "$APPLY_MESSAGE"
+}
 write_apply_json() { # write_apply_json STATUS MESSAGE
   ensure_updates_dir
-  local status="$1" message="$2" finished=""
-  case "$status" in success|error) finished="$(now_utc)";; esac
+  local status="$1" message="$2" finished="" steps="" i
+  APPLY_MESSAGE="$message"
+  case "$status" in
+    success)
+      finished="$(now_utc)"; apply_step_close
+      for i in "${!APPLY_STEP_IDS[@]}"; do
+        if [[ "${APPLY_STEP_STATES[$i]}" == pending ]]; then APPLY_STEP_STATES[i]=skipped; fi
+      done ;;
+    error) finished="$(now_utc)"; apply_step_close error ;;
+  esac
+  for i in "${!APPLY_STEP_IDS[@]}"; do
+    steps+="${steps:+,}
+    {\"id\": \"$(json_esc "${APPLY_STEP_IDS[$i]}")\", \"label\": \"$(json_esc "${APPLY_STEP_LABELS[$i]}")\", \"status\": \"$(json_esc "${APPLY_STEP_STATES[$i]}")\"}"
+  done
   local tmp; tmp="$(private_tmp apply.json)"
   cat > "$tmp" <<EOF
 {
-  "schema": 1,
+  "schema": 2,
   "status": "$(json_esc "$status")",
   "message": "$(json_esc "$message")",
   "started_at": "$(json_esc "${APPLY_STARTED_AT:-}")",
   "finished_at": "$(json_esc "$finished")",
-  "updated_at": "$(now_utc)"
+  "updated_at": "$(now_utc)",
+  "step": "$(json_esc "$APPLY_STEP")",
+  "step_started_at": "$(json_esc "$APPLY_STEP_STARTED_AT")",
+  "steps": [$steps${steps:+
+  }]
 }
 EOF
   publish_file "$tmp" "$APPLY_JSON"
@@ -2224,6 +2321,7 @@ apply_host_layer() { # apply_host_layer STAGED(0|1) VLLM_MOVED(0|1)
       fi
     else
       warn "host-side convergence reported errors — the stamp is NOT written; the next apply retries."
+      apply_step_warn
       warn "  Details: sudo $sw converge"
     fi
   elif [[ "$2" == 1 ]]; then
@@ -2237,7 +2335,7 @@ apply_host_layer() { # apply_host_layer STAGED(0|1) VLLM_MOVED(0|1)
       ( cd "$DATA_DIR/llm" && docker compose pull && docker compose up -d ) && vllm_ok=1
     fi
     if [[ "$vllm_ok" == 1 ]]; then info "vLLM containers recreated."
-    else warn "vLLM image update failed — check: docker logs suite366-vllm-llm"; fi
+    else warn "vLLM image update failed — check: docker logs suite366-vllm-llm"; apply_step_warn; fi
   fi
 }
 
@@ -2350,14 +2448,20 @@ do_apply() {
   fi
 
   APPLY_STARTED_AT="$(now_utc)"
+  # The steps of this run, published with every write of apply.json from here
+  # on: the app draws its progress bar from them (apply_step below).
+  apply_plan_from_diffs
   write_apply_json running "applying: $summary_line"
   trap apply_exit_trap EXIT
 
   # Offline source: load every bundled image FIRST, so the helm upgrade and the
   # compose recreate below find them locally and never reach for a registry.
   if [[ "$UPDATE_SOURCE" == "usb" ]]; then
+    apply_step images
     import_package_images
   fi
+
+  apply_step prepare
 
   # The host layer FIRST, files only: the compose and switch-model.sh in place
   # must be the new ones before .env moves or any container is recreated.
@@ -2404,21 +2508,28 @@ do_apply() {
   if ensure_appliance_values; then values_changed=1; fi
   [[ "$chart_diff" == 1 ]] || target_chart="${cur_chart:-$want_chart}"
   if [[ "$chart_diff" == 1 || "$app_diff" == 1 || "$values_changed" == 1 ]]; then
+    apply_step app
     grep -q '^browser:' "$vals" && ensure_k3s_pid_limit
     log "helm upgrade $RELEASE: chart ${cur_chart:-?} -> $target_chart, app ${cur_app:-?} -> ${want_app:-unchanged}$([[ "$values_changed" == 1 ]] && printf ', values.yaml converged')"
     roll_release "$target_chart"
     # After the health check below; the flag is read there.
   fi
 
+  apply_step health
   log "Health check"
-  kc -n "$NAMESPACE" wait --for=condition=Available deploy --all --timeout=180s \
-    || warn "Not all deployments became Available — check: sudo k3s kubectl -n $NAMESPACE get pods"
+  if ! kc -n "$NAMESPACE" wait --for=condition=Available deploy --all --timeout=180s; then
+    warn "Not all deployments became Available — check: sudo k3s kubectl -n $NAMESPACE get pods"
+    apply_step_warn
+  fi
   if [[ "$values_changed" == 1 ]]; then restart_sandbox_api; fi
 
   # The vLLM stack, one pass: the new host layer and/or the new base image.
   if [[ "$host_staged" == 1 || "$vllm_moved" == 1 ]]; then
+    apply_step llm
     apply_host_layer "$host_staged" "$vllm_moved"
   fi
+
+  apply_step finish
 
   # The helm upgrade above re-pushed the Secret from values.yaml, so the app may
   # have restarted onto a key the database row does not carry. DEEP=1: a POST is
