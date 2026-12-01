@@ -126,6 +126,8 @@ wait_for() { # wait_for SECONDS COMMAND… -> 0 once the command succeeds
   while (( n-- > 0 )); do "$@" >/dev/null 2>&1 && return 0; /bin/sleep 0.1; done
   return 1
 }
+# How many of the two files a switch in flight keeps beside .env are there.
+leftovers() { local n=0 f; for f in "$1/llm/.switch-pending" "$1/llm/.env.before-switch"; do [[ -e "$f" ]] && n=$((n + 1)); done; echo "$n"; }
 waiting() { [[ "$(st "$1" message)" == "waiting for the rallm engine (starting)" ]]; }
 # After a SIGKILL the lock outlives the script by the command it was running
 # (a `sleep`, here 0.1 s, holds the inherited descriptor): wait for it.
@@ -150,7 +152,7 @@ check "exits 0" "$rc" "0"
 check "state: success" "$(st "$B" status)/$(st "$B" target)" "success/rallm"
 check ".env is on rallm" "$(envv "$B" LLM_PROFILE)" "rallm"
 check "the chart values follow" "$(chartv "$B")" "$RALLM"
-check "no record of a switch in flight is left" "$(ls -A "$B/llm" | grep -cE '^\.switch-pending$|^\.env\.before-switch$')" "0"
+check "no record of a switch in flight is left" "$(leftovers "$B")" "0"
 
 # --- 2. SIGTERM, as at shutdown ----------------------------------------------------
 echo "== a switch stopped by SIGTERM (the reboot button) =="
@@ -183,7 +185,7 @@ check "state: success" "$(st "$B" status)/$(st "$B" target)" "success/rallm"
 check "the chart values follow" "$(chartv "$B")" "$RALLM"
 contains "the engine was recreated on the profile" "$(cat "$B/docker.log")" "docker compose up -d --force-recreate vllm-llm"
 contains "the release was rolled" "$(cat "$B/docker.log")" "helm upgrade --install drive"
-check "nothing is left to finish" "$(ls -A "$B/llm" | grep -cE '^\.switch-pending$|^\.env\.before-switch$')" "0"
+check "nothing is left to finish" "$(leftovers "$B")" "0"
 out="$(sw "$B" recover)"
 contains "a second recover has nothing to do" "$out" "nothing to recover"
 check "…and does not touch the state" "$(st "$B" status)" "success"
@@ -208,7 +210,7 @@ check "…rolled back to the profile from BEFORE the interrupted run" "$(envv "$
 check "state: error" "$(st "$B" status)" "error"
 contains "…naming the profile it came back to" "$(st "$B" message)" "rolled back to qwen27b"
 check "the chart values never moved" "$(chartv "$B")" "$QWEN"
-check "the switch is over: nothing for the next start" "$(ls -A "$B/llm" | grep -cE '^\.switch-pending$|^\.env\.before-switch$')" "0"
+check "the switch is over: nothing for the next start" "$(leftovers "$B")" "0"
 
 # --- 5. "running" with no switch in flight -------------------------------------------
 echo "== a 'running' nobody is running (a box from before the record) =="

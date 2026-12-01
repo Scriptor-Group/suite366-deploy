@@ -120,6 +120,7 @@ H
 
 run() { # run CODE -> output ; RC = exit status
   local out rc
+  # shellcheck disable=SC2097,SC2098
   out="$(PATH="$WORK/bin:$ORIG_PATH" WORK="$WORK" bash -c "set -euo pipefail; . '$WORK/prelude.sh'; $1" 2>&1)"
   rc=$?
   printf '%s\n' "$out"
