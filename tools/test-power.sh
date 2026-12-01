@@ -58,7 +58,7 @@ H
   # The paths and the helpers, as update.sh defines them.
   sed -n '/^UPDATES_DIR=/p; /^STATE_JSON=/p; /^APPLY_JSON=/p; /^POWER_JSON=/p; /^PRIVATE_DIR=/p; /^POWER_PENDING=/p; /^POWER_PENDING_LEGACY=/p; /^HOST_JSON=/p; /^BROWSER_EGRESS_JSON=/p; /^APP_GID=/p; /^TRIGGER_WHO=/p; /^TRIGGER_REFUSED=/p' "$REPO/update.sh"
   sed -n '/^now_utc() {/,/}$/p' "$REPO/update.sh"
-  for f in json_esc ensure_updates_dir private_tmp published_ok publish_file trigger_ok consume_trigger write_power_json do_power host_lan_interfaces write_host_json browser_egress_tool write_browser_egress_json install_units; do
+  for f in json_esc ensure_updates_dir private_tmp published_ok publish_file trigger_ok consume_trigger write_power_json apply_interrupted_by_restart do_power host_lan_interfaces write_host_json browser_egress_tool write_browser_egress_json install_units; do
     sed -n "/^$f() {/,/^}/p" "$REPO/update.sh"
   done
   # chown to a gid this user may not have: the self-test runs unprivileged —

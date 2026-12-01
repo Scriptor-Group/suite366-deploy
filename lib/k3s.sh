@@ -31,6 +31,13 @@ kubelet-arg:
   - pod-max-pids=$K3S_POD_PIDS
 EOF
 )"
+  # `resolv-conf:` is update.sh's (converge_cluster_dns): it adds the line once
+  # the file it names exists, at the end of the install and on every apply. A
+  # re-run of this installer keeps it — dropping it would hand the cluster's
+  # upstream DNS back to k3s and its 8.8.8.8 fallback, with a restart each way.
+  local resolv_line
+  resolv_line="$(grep -m1 '^resolv-conf: ' "$cfg" 2>/dev/null || true)"
+  if [[ -n "$resolv_line" ]]; then new+=$'\n'"$resolv_line"; fi
   if [[ "$(cat "$cfg" 2>/dev/null)" != "$new" ]]; then
     printf '%s\n' "$new" > "$cfg"
     if have k3s; then
