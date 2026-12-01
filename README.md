@@ -1006,7 +1006,14 @@ cat /opt/suite366/update-available    # marker file, present only when one is pe
 drive-app pod (`/appliance-update`, wired by the `extraVolumes` block in
 [`values.yaml`](values.yaml)). `update.sh check` publishes `state.json` there
 (versions, diff, channel notes) and `update.sh apply` tracks progress in
-`apply.json` — that's what the admin UI banner reads. The app requests a check
+`apply.json` — that's what the admin UI banner reads. Since schema 2 the file
+also carries the **steps** of the run, decided once from the diffs (`images`
+from a USB package only, `prepare`, `app` when the release rolls, `health`,
+`llm` when the vLLM host side moves, `finish`), each `pending`, `running`,
+`done`, `warning`, `skipped` or `error`, plus the one in progress (`step`,
+`step_started_at`): the app's *System update* page draws its progress bar from
+them. Each step ships an English `label`, so an app older than a step still
+names it. The app requests a check
 or an apply by dropping a `check-requested` / `apply-requested` trigger file,
 picked up by systemd `.path` units (`suite366-update-check.path`,
 `suite366-update-apply.path`, installed by `update.sh install-units`). The
