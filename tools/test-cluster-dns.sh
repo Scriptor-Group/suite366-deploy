@@ -104,11 +104,11 @@ H
   printf 'DATA_DIR=%s\nSYSTEMD_DIR=%s\nNM_DISPATCHER_DIR=%s\nK3S_CONFIG=%s\nCOREDNS_SANDBOXES=%s\nDNS_SOURCES="%s %s"\nPROC_STAT=%s\n' \
     "$WORK/data" "$WORK/systemd" "$WORK/nm" "$WORK/k3s-config.yaml" "$WORK/cluster/sandbox" \
     "$WORK/host/resolved.conf" "$WORK/host/etc-resolv.conf" "$WORK/proc-stat"
-  sed -n '/^UPDATES_DIR=/p; /^STATE_JSON=/p; /^APPLY_JSON=/p; /^POWER_JSON=/p; /^PRIVATE_DIR=/p; /^HOST_JSON=/p; /^BROWSER_EGRESS_JSON=/p; /^APP_GID=/p; /^K3S_CONFIG_FILE=/p; /^DNS_UPSTREAM_FILE=/p; /^COREDNS_OVERRIDE_KEY=/p; /^APPLY_STARTED_AT=/p' "$REPO/update.sh"
+  sed -n '/^UPDATES_DIR=/p; /^STATE_JSON=/p; /^APPLY_JSON=/p; /^POWER_JSON=/p; /^PRIVATE_DIR=/p; /^HOST_JSON=/p; /^BROWSER_EGRESS_JSON=/p; /^APP_GID=/p; /^K3S_CONFIG_FILE=/p; /^DNS_UPSTREAM_FILE=/p; /^COREDNS_OVERRIDE_KEY=/p' "$REPO/update.sh"
   sed -n '/^now_utc() {/,/}$/p' "$REPO/update.sh"
-  # write_apply_json holds a JSON heredoc whose `}` sits at column 0: taken up to
-  # its last statement, and closed here.
-  sed -n '/^write_apply_json() {/,/^  publish_file "\$tmp" "\$APPLY_JSON"$/p' "$REPO/update.sh"; printf '}\n'
+  # The step helpers and write_apply_json, as one block: its heredoc closes a
+  # JSON object in column 0, which a per-function extraction would stop at.
+  sed -n '/^APPLY_STARTED_AT=""/,/^# --- power.json/p' "$REPO/update.sh"
   for f in json_esc json_get ensure_updates_dir private_tmp published_ok publish_file \
            apply_interrupted_by_restart browser_egress_busy \
            dns_usable_ns render_dns_upstream dns_nameservers_of k3s_node_ip write_dns_upstream \
