@@ -193,6 +193,8 @@ remove_systemd_units() {
   log "systemd units"
   local units=(
     suite366-update.timer
+    suite366-dns-upstream.path
+    suite366-dns-upstream.service
     suite366-update-apply.path
     suite366-update-check.path
     suite366-update-apply.service
@@ -225,8 +227,9 @@ remove_vllm_stack() {
   # install.sh (lib/vllm.sh) lowers vm.swappiness for the Flash-Next engine.
   rm -f /etc/sysctl.d/90-suite366-vllm.conf
   # …and arms the unit that lets the app request a model switch.
-  systemctl disable --now suite366-llm-switch.path >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/suite366-llm-switch.path /etc/systemd/system/suite366-llm-switch.service
+  systemctl disable --now suite366-llm-switch.path suite366-llm-switch-recover.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/suite366-llm-switch.path /etc/systemd/system/suite366-llm-switch.service \
+        /etc/systemd/system/suite366-llm-switch-recover.service
   local compose="$DATA_DIR/llm/docker-compose.yml"
   if [[ -f "$compose" ]]; then
     ( cd "$DATA_DIR/llm" && docker compose down --remove-orphans >/dev/null 2>&1 ) \

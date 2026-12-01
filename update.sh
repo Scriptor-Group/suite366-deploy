@@ -71,6 +71,10 @@
 #                 registry needed). `refresh` recomputes the box's own
 #                 addresses in denyCidrs (boot, address change) and rolls only
 #                 when they moved. `show` lists the entries.
+#   dns-upstream    hand the cluster's resolver the DNS servers of the connected
+#                   interface ($DATA_DIR/dns/resolv.conf, read by the kubelet),
+#                   and restart CoreDNS when they changed. Run before k3s at
+#                   boot and whenever systemd-resolved rewrites its list.
 #   public-ingress  converge the tunnel's Traefik entrypoint (suite366-public,
 #                 :8443, sets X-Suite366-Ingress: public) and publish
 #                 PUBLIC_INGRESS_PORT in update.env once it is live. `apply`
@@ -578,6 +582,27 @@ write_power_json() { # write_power_json STATUS [ACTION REQUESTED_BY REQUESTED_AT
   publish_file "$tmp" "$POWER_JSON"
 }
 
+# An apply that the restart of the box cut short left apply.json on "running":
+# the app then shows an update in progress for ever, refuses to power the box
+# off ("an update is being applied") and the agents' browser answers "busy" to
+# every request. Same failure as the model switch of promaxgb10-6452
+# (2026-11-25), one file over. Run at every boot by `power booted`: a "running"
+# written BEFORE this boot cannot be running. The date test matters —
+# install-units starts that unit in the middle of an apply on a box that never
+# had it, and that apply is very much alive.
+apply_interrupted_by_restart() {
+  published_ok "$APPLY_JSON" && grep -q '"status": *"running"' "$APPLY_JSON" 2>/dev/null || return 0
+  local written boot
+  written="$(stat -c %Y "$APPLY_JSON" 2>/dev/null || echo 0)"
+  boot="$(awk '$1 == "btime" { print $2 }' "${PROC_STAT:-/proc/stat}" 2>/dev/null)"
+  [[ "$boot" =~ ^[0-9]+$ ]] || return 0
+  (( written < boot )) || return 0
+  APPLY_STARTED_AT="$(json_get started_at < "$APPLY_JSON" 2>/dev/null || true)"
+  write_apply_json error "the update was interrupted by a restart of the box before its end — run it again"
+  warn "apply.json said \"running\" from before this boot — marked as interrupted."
+  logger -t suite366-update "apply: interrupted by a restart, marked as error" 2>/dev/null || true
+}
+
 # --- power: shut the box down or reboot it, from the app or by hand ----------
 # Orderly: `systemctl poweroff|reboot` stops k3s and suite366-vllm.service (its
 # ExecStop is a compose down) before the kernel goes. `--no-block` so the
@@ -595,6 +620,7 @@ do_power() { # do_power shutdown | reboot | booted
       # the last request alone; it only seeds the file when there is none —
       # its presence is the app's signal that this host takes power requests.
       ensure_updates_dir
+      apply_interrupted_by_restart
       # A box that rebooted on the previous updater left its record in the
       # shared directory: take it from there once, as long as it is a plain file.
       if [[ ! -f "$POWER_PENDING" && -f "$POWER_PENDING_LEGACY" && ! -L "$POWER_PENDING_LEGACY" ]]; then
@@ -1239,8 +1265,19 @@ browser_egress_roll() { # browser_egress_roll CHART_VERSION BACKUP -> 0 rolled, 
 # is about to): two helm upgrades on one release fail each other.
 browser_egress_busy() {
   if published_ok "$APPLY_JSON" && grep -q '"status": *"running"' "$APPLY_JSON" 2>/dev/null; then return 0; fi
-  local llm="$DATA_DIR/llm-state/state.json"
-  if [[ -f "$llm" && ! -L "$llm" ]] && grep -q '"switch": *{"status": *"running"' "$llm" 2>/dev/null; then return 0; fi
+  local llm="$DATA_DIR/llm-state/state.json" lock="$DATA_DIR/llm/.switch.lock"
+  if [[ -f "$llm" && ! -L "$llm" ]] && grep -q '"switch": *{"status": *"running"' "$llm" 2>/dev/null; then
+    # switch-model.sh holds this lock for as long as a switch or a converge
+    # runs. A "running" nobody holds it for is what a killed run left in the
+    # file (promaxgb10-6452 said "running" for six days): not a reason to
+    # refuse. No lock file at all is a host layer from before it — believe
+    # the state, as before.
+    if [[ -f "$lock" && ! -L "$lock" ]] && ( exec 8<"$lock" && flock -n 8 ) 2>/dev/null; then
+      :
+    else
+      return 0
+    fi
+  fi
   return 1
 }
 
@@ -2358,6 +2395,272 @@ roll_release() { # roll_release CHART_VERSION
     || die "helm upgrade failed — roll back with: sudo helm rollback $RELEASE -n $NAMESPACE"
 }
 
+# --- DNS: what the cluster's resolver forwards to, and what it must not -----------
+# Two things left the box through CoreDNS that had no business outside it.
+#
+# 1. Where it forwards. CoreDNS forwards what it does not serve to the
+#    nameservers of ITS resolv.conf, which the kubelet copies into the pod when
+#    it creates it. k3s picks the file once, at start — and when the host has
+#    no usable DNS server yet (the wifi comes up after k3s at boot), it writes
+#    its own with `nameserver 8.8.8.8` and uses that until the next start.
+#    CoreDNS then asks Google for every name, on any network, for ever: nothing
+#    resolves on a site without Internet, the customer's intranet names never
+#    do, and every lookup of the box is visible outside. Seen on gb10-812nqm4
+#    and promaxgb10-6452 (2026-12-01).
+#    So the kubelet is given a file of ours (`resolv-conf:` in the k3s
+#    config, never k3s's choice again), holding the DNS servers of the
+#    connected interface as systemd-resolved lists them, rewritten when that
+#    list changes; and CoreDNS, whose copy is frozen at pod creation, is
+#    restarted when its copy no longer matches.
+#
+# 2. What it forwards. A pod's resolv.conf says `ndots:5` and carries the
+#    host's search domain after the cluster's. A name like
+#    service-drive-app.suite366.svc.cluster.local has four dots: the resolver
+#    tries it with every search suffix first, and the last one —
+#    …svc.cluster.local.<the LAN's domain> — is not in the cluster zone, so
+#    CoreDNS forwarded it. Every in-cluster call leaked the name of a service
+#    to the upstream resolver. A `template` in the server block answers
+#    NXDOMAIN to any name with `cluster.local.` in the middle: it never leaves.
+#    It goes in the `coredns-custom` ConfigMap, which k3s's Corefile imports
+#    and never rewrites.
+K3S_CONFIG_FILE="${K3S_CONFIG:-/etc/rancher/k3s/config.yaml}"
+DNS_UPSTREAM_FILE="${DNS_UPSTREAM_FILE:-$DATA_DIR/dns/resolv.conf}"
+# Where the host's real upstream servers are listed. systemd-resolved's file
+# first: /etc/resolv.conf is its stub (127.0.0.53), which a pod cannot reach.
+DNS_SOURCES="${DNS_SOURCES:-/run/systemd/resolve/resolv.conf /etc/resolv.conf}"
+COREDNS_SANDBOXES="${COREDNS_SANDBOXES:-/var/lib/rancher/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes}"
+
+dns_usable_ns() { # dns_usable_ns ADDRESS -> prints 4 or 6 for a server CoreDNS can forward to, nothing otherwise
+  local a="$1"
+  if [[ "$a" =~ ^([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+    # Loopback is CoreDNS itself from inside the pod (a forwarding loop, and
+    # CoreDNS exits on one); link-local and multicast are not servers.
+    case "$a" in 127.*|0.*|169.254.*) return 0 ;; esac
+    (( 10#${BASH_REMATCH[1]} < 224 )) || return 0
+    printf 4
+  elif [[ "$a" == *:* && "$a" =~ ^[0-9A-Fa-f:.]+$ ]]; then
+    # A scoped address (fe80::1%eth0) fails the test above; link-local ones
+    # without a scope cannot be routed from a pod either.
+    case "${a,,}" in ::1|::|fe8*|fe9*|fea*|feb*|ff*) return 0 ;; esac
+    printf 6
+  fi
+}
+
+# The file the kubelet hands to CoreDNS. IPv4 servers first and, when there is
+# one, alone: the pod network is IPv4, and an IPv6 upstream CoreDNS cannot
+# reach is one more server it has to learn is down. Three at most (the
+# kubelet's limit). The search line is kept: a pod resolves a short intranet
+# name the way the host does.
+# With no server to name, a placeholder on the box itself (the node address,
+# where nothing answers DNS): CoreDNS must still START, because it also serves
+# the cluster's own names, and a file without a nameserver stops it. Exit
+# status 1 says the result is that placeholder.
+render_dns_upstream() { # render_dns_upstream NODE_IP -> resolv.conf on stdout; 0 real servers, 1 placeholder
+  local node_ip="$1" src kw val rest fam v4=() v6=() search="" picked=() a
+  for src in $DNS_SOURCES; do
+    [[ -f "$src" && -r "$src" ]] || continue
+    v4=(); v6=(); search=""
+    while read -r kw val rest; do
+      case "$kw" in
+        nameserver)
+          fam="$(dns_usable_ns "$val")"
+          # The placeholder of an earlier run, read back from a host that
+          # points at itself: not a server.
+          if [[ "$val" == "$node_ip" ]]; then fam=""; fi
+          case " ${v4[*]} ${v6[*]} " in *" $val "*) fam="" ;; esac
+          if [[ "$fam" == 4 ]]; then v4+=("$val"); elif [[ "$fam" == 6 ]]; then v6+=("$val"); fi ;;
+        search|domain)
+          val="$val${rest:+ $rest}"
+          if [[ -z "$search" && "$val" =~ ^[A-Za-z0-9._\ -]+$ ]]; then search="$val"; fi ;;
+      esac
+    done < "$src"
+    if (( ${#v4[@]} + ${#v6[@]} > 0 )); then break; fi
+  done
+  if (( ${#v4[@]} > 0 )); then picked=("${v4[@]}"); else picked=("${v6[@]}"); fi
+  printf '# Suite 366 — the DNS servers the cluster forwards to: those of the connected\n'
+  printf '# interface, as systemd-resolved lists them. The kubelet reads this file (k3s\n'
+  printf '# resolv-conf) and CoreDNS gets a copy. Written by `update.sh dns-upstream`:\n'
+  printf '# an edit here is overwritten at the next change of network.\n'
+  if (( ${#picked[@]} == 0 )); then
+    printf '# No DNS server is known on this host: a placeholder on the box itself, where\n'
+    printf '# nothing answers, so that CoreDNS starts and serves the cluster names.\n'
+    printf 'nameserver %s\n' "$node_ip"
+    return 1
+  fi
+  [[ -z "$search" ]] || printf 'search %s\n' "$search"
+  for a in "${picked[@]:0:3}"; do printf 'nameserver %s\n' "$a"; done
+}
+
+dns_nameservers_of() { # dns_nameservers_of FILE -> its nameserver addresses, sorted, one line
+  { awk '$1 == "nameserver" { print $2 }' "$1" 2>/dev/null || true; } | sort | tr '\n' ' '
+}
+
+k3s_node_ip() {
+  local ip
+  ip="$(sed -n 's/^node-ip:[[:space:]]*//p' "$K3S_CONFIG_FILE" 2>/dev/null | head -1 | tr -d "\"' ")" || true
+  if [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then printf '%s' "$ip"; fi
+}
+
+# Nothing better to say than what the file already holds: a boot where the
+# network is not up yet must not replace yesterday's servers with a
+# placeholder — on the same network they are still the right ones.
+write_dns_upstream() { # -> 0 the file changed, 1 it did not, 2 it cannot be written (no node address)
+  local ip tmp rc=0
+  ip="$(k3s_node_ip)"
+  [[ -n "$ip" ]] || return 2
+  mkdir -p "$(dirname "$DNS_UPSTREAM_FILE")"
+  tmp="$(mktemp "$DNS_UPSTREAM_FILE.XXXXXX")" || return 2
+  render_dns_upstream "$ip" > "$tmp" || rc=1
+  chmod 0644 "$tmp"
+  if [[ "$rc" == 1 && -f "$DNS_UPSTREAM_FILE" && ! -L "$DNS_UPSTREAM_FILE" \
+        && -n "$(dns_nameservers_of "$DNS_UPSTREAM_FILE" | tr -d ' ')" \
+        && "$(dns_nameservers_of "$DNS_UPSTREAM_FILE")" != "$ip " ]]; then
+    rm -f "$tmp"; return 1
+  fi
+  if [[ -f "$DNS_UPSTREAM_FILE" && ! -L "$DNS_UPSTREAM_FILE" ]] && cmp -s "$tmp" "$DNS_UPSTREAM_FILE"; then
+    rm -f "$tmp"; return 1
+  fi
+  mv -f "$tmp" "$DNS_UPSTREAM_FILE"
+  return 0
+}
+
+cluster_answers() { kc --request-timeout=5s get --raw /readyz >/dev/null 2>&1; }
+
+# The path the running kubelet reads, from the kubelet itself (it is embedded
+# in k3s: no command line to look at).
+kubelet_resolv_conf() {
+  local node
+  node="$(kc --request-timeout=5s get nodes -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)" || return 0
+  [[ -n "$node" ]] || return 0
+  { kc --request-timeout=5s get --raw "/api/v1/nodes/$node/proxy/configz" 2>/dev/null || true; } \
+    | sed -n 's/.*"resolvConf":"\([^"]*\)".*/\1/p' | head -1
+}
+
+# CoreDNS's own copy: the resolv.conf of its pod sandbox, on the host (its image
+# has no shell to read it from inside).
+coredns_nameservers() { # -> sorted nameservers of the running CoreDNS, or nothing when it cannot be read
+  local id f
+  id="$(k3s crictl pods --namespace kube-system --label k8s-app=kube-dns --state ready -q 2>/dev/null | head -1)" || return 0
+  [[ "$id" =~ ^[0-9a-f]+$ ]] || return 0
+  f="$COREDNS_SANDBOXES/$id/resolv.conf"
+  [[ -f "$f" ]] || return 0
+  dns_nameservers_of "$f"
+}
+
+restart_coredns() { # restart_coredns REASON
+  kc -n kube-system get deploy coredns >/dev/null 2>&1 || return 0
+  if kc -n kube-system rollout restart deploy/coredns >/dev/null 2>&1; then
+    kc -n kube-system rollout status deploy/coredns --timeout=90s >/dev/null 2>&1 \
+      || warn "CoreDNS rollout incomplete — names may take ~30s to resolve again."
+    info "CoreDNS restarted ($1)."
+    logger -t suite366-update "dns: CoreDNS restarted ($1)" 2>/dev/null || true
+  else
+    warn "could not restart CoreDNS — it keeps its previous upstream servers until its pod is recreated."
+  fi
+}
+
+# `dns-upstream`: the file, then CoreDNS if its copy is another list. Cheap and
+# idempotent — systemd-resolved rewrites its file several times while a link
+# comes up, and each time lands here.
+do_dns_upstream() {
+  local rc=0 want cur
+  write_dns_upstream || rc=$?
+  if [[ "$rc" == 2 ]]; then
+    info "dns: no node-ip in $K3S_CONFIG_FILE — the cluster's upstream DNS is left to k3s."
+    return 0
+  fi
+  if [[ "$rc" == 0 ]]; then info "dns: upstream servers now $(dns_nameservers_of "$DNS_UPSTREAM_FILE")($DNS_UPSTREAM_FILE)"; fi
+  # Before k3s at boot, or on a box without a cluster yet: the file is all
+  # there is to do, and the pods created next read it.
+  have k3s && cluster_answers || return 0
+  # Until the kubelet reads OUR file (the next apply sets it and restarts k3s),
+  # a new CoreDNS pod would only get k3s's choice again.
+  [[ "$(kubelet_resolv_conf)" == "$DNS_UPSTREAM_FILE" ]] || return 0
+  want="$(dns_nameservers_of "$DNS_UPSTREAM_FILE")"; cur="$(coredns_nameservers)"
+  if [[ -n "$cur" && "$cur" != "$want" ]]; then
+    restart_coredns "upstream DNS ${cur% } -> ${want% }"
+  fi
+}
+
+# The template of point 2 above. `fallthrough` is not optional: without it a
+# name the regex does not match is answered SERVFAIL instead of going on to
+# the kubernetes and forward plugins — every lookup of the cluster.
+COREDNS_OVERRIDE_KEY="suite366.override"
+coredns_override() {
+  # printf, not a heredoc: the self-tests extract a function up to its closing
+  # brace, and the template's own `}` at column 0 would end it early.
+  printf '%s\n' \
+    '# Suite 366 (update.sh) — a cluster name with a search suffix appended' \
+    '# (…svc.cluster.local.<LAN domain>, what ndots:5 makes every pod try first)' \
+    '# is answered here and never forwarded to the upstream resolver.' \
+    'template ANY ANY . {' \
+    '    match "(^|\.)cluster\.local\..+$"' \
+    '    rcode NXDOMAIN' \
+    '    fallthrough' \
+    '}'
+}
+
+ensure_coredns_override() { # -> 0 the ConfigMap changed, 1 it did not (or could not)
+  local want cur patch
+  # A CoreDNS that does not import the custom directory (a k3s from before the
+  # feature, a Corefile someone replaced) would ignore the ConfigMap.
+  kc -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' 2>/dev/null \
+    | grep -q 'import /etc/coredns/custom/\*\.override' || return 1
+  want="$(coredns_override)"
+  cur="$(kc -n kube-system get cm coredns-custom -o "jsonpath={.data.${COREDNS_OVERRIDE_KEY//./\\.}}" 2>/dev/null || true)"
+  [[ "$cur" == "$want" ]] && return 1
+  have python3 || { warn "python3 missing — the CoreDNS filter for cluster names was not installed."; return 1; }
+  # One key of a ConfigMap an operator may share: created when absent, merged
+  # otherwise.
+  patch="$(printf '%s' "$want" | python3 -c 'import json,sys; print(json.dumps({"data": {sys.argv[1]: sys.stdin.read() + "\n"}}))' "$COREDNS_OVERRIDE_KEY")"
+  if ! kc -n kube-system get cm coredns-custom >/dev/null 2>&1; then
+    kc -n kube-system create cm coredns-custom >/dev/null 2>&1 \
+      || { warn "could not create the coredns-custom ConfigMap."; return 1; }
+  fi
+  kc -n kube-system patch cm coredns-custom --type merge -p "$patch" >/dev/null 2>&1 \
+    || { warn "could not write $COREDNS_OVERRIDE_KEY into the coredns-custom ConfigMap."; return 1; }
+  return 0
+}
+
+# What an apply (and the install) converge. In this order: the file first, so
+# that the kubelet never reads a path that does not exist; then the k3s
+# setting, with the one k3s restart it costs on a box that did not have it (the
+# containers keep running, KillMode=process); then CoreDNS, restarted once for
+# whatever changed. Best-effort: it never fails the apply.
+converge_cluster_dns() {
+  have k3s || return 0
+  local rc=0 restart="" i want cur
+  write_dns_upstream || rc=$?
+  if [[ "$rc" == 2 ]]; then
+    warn "dns: no node-ip in $K3S_CONFIG_FILE — the cluster's upstream DNS is left to k3s."
+  elif [[ ! -f "$K3S_CONFIG_FILE" ]]; then
+    :
+  elif grep -q '^resolv-conf:' "$K3S_CONFIG_FILE"; then
+    if ! grep -qxF "resolv-conf: $DNS_UPSTREAM_FILE" "$K3S_CONFIG_FILE"; then
+      warn "dns: $K3S_CONFIG_FILE names its own resolv-conf — left as it is (the cluster does not follow the host's DNS)."
+    fi
+  else
+    printf 'resolv-conf: %s\n' "$DNS_UPSTREAM_FILE" >> "$K3S_CONFIG_FILE"
+    log "k3s: the cluster's upstream DNS follows the host ($(dns_nameservers_of "$DNS_UPSTREAM_FILE")) — restarting k3s"
+    if systemctl restart k3s; then
+      for i in $(seq 1 60); do kc get nodes >/dev/null 2>&1 && break; sleep 2; done
+      kc wait --for=condition=Ready node --all --timeout=120s >/dev/null 2>&1 \
+        || warn "node not Ready yet after the k3s restart — check: sudo k3s kubectl get nodes"
+    else
+      warn "k3s restart failed — check: journalctl -u k3s"
+    fi
+  fi
+  cluster_answers || return 0
+  if ensure_coredns_override; then restart="filter for cluster names installed"; fi
+  if [[ "$(kubelet_resolv_conf)" == "$DNS_UPSTREAM_FILE" ]]; then
+    want="$(dns_nameservers_of "$DNS_UPSTREAM_FILE")"; cur="$(coredns_nameservers)"
+    if [[ -n "$cur" && "$cur" != "$want" ]]; then
+      restart="${restart:+$restart, }upstream DNS ${cur% } -> ${want% }"
+    fi
+  fi
+  [[ -z "$restart" ]] || restart_coredns "$restart"
+}
+
 # --- k3s: a PID ceiling per pod -----------------------------------------------
 # Kubernetes has no per-container equivalent of the Docker driver's
 # BROWSER_PIDS_LIMIT: the cap is the kubelet's podPidsLimit, which lib/k3s.sh
@@ -2439,6 +2742,7 @@ do_apply() {
     write_state_json 0
     write_apply_json idle "already up to date (chart ${cur_chart:-?}, app ${cur_app:-?})"
     install_units
+    converge_cluster_dns
     self_update
     converge_backup
     reconcile_and_check_vllm_db 0
@@ -2570,6 +2874,9 @@ do_apply() {
   # refresh this script for the next run. Ordered BEFORE write_state_json so the
   # retired offline source is reflected in the state the app reads.
   install_units
+  # May restart k3s once, on a box that did not have the setting: here, after
+  # the release has rolled and been checked.
+  converge_cluster_dns
   # Before the staged package is retired: a hook may carry its own layer in it.
   run_update_hooks apply
   if [[ "$UPDATE_SOURCE" == "usb" ]]; then
@@ -2819,6 +3126,36 @@ RestartSec=120
 [Install]
 WantedBy=multi-user.target
 EOF
+  # The cluster's upstream DNS (see converge_cluster_dns): before k3s at boot,
+  # so that the pods it creates read today's servers, and again whenever
+  # systemd-resolved rewrites its list — a new lease, another wifi, a cable
+  # plugged in. The service only restarts CoreDNS when the list really differs.
+  cat > "$SYSTEMD_DIR/suite366-dns-upstream.service" <<EOF
+[Unit]
+Description=Suite 366 — hand the cluster the DNS servers of the connected interface
+After=systemd-resolved.service
+Before=k3s.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-$DATA_DIR/update.env
+ExecStart=$DATA_DIR/update.sh dns-upstream
+# Ordered before k3s: it must never be what holds the cluster back.
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat > "$SYSTEMD_DIR/suite366-dns-upstream.path" <<EOF
+[Unit]
+Description=Suite 366 — watch the host's DNS servers for the cluster
+
+[Path]
+PathChanged=/run/systemd/resolve/resolv.conf
+
+[Install]
+WantedBy=multi-user.target
+EOF
   if [[ -d "$NM_DISPATCHER_DIR" ]]; then
     cat > "$NM_DISPATCHER_DIR/90-suite366-host-facts" <<EOF
 #!/bin/sh
@@ -2845,6 +3182,8 @@ EOF
   # the release, and install-units also runs at the end of an apply.
   systemctl enable suite366-browser-egress-refresh.service >/dev/null 2>&1 || true
   systemctl start --no-block suite366-browser-egress-refresh.service >/dev/null 2>&1 || true
+  systemctl enable suite366-dns-upstream.service >/dev/null 2>&1 || true
+  systemctl enable --now suite366-dns-upstream.path >/dev/null 2>&1 || true
   # Belt and braces for a systemd that could not start the booted unit (or a
   # stub): the app must find power.json after install-units, whatever happened.
   published_ok "$POWER_JSON" || write_power_json idle
@@ -3975,6 +4314,8 @@ case "$MODE" in
     ;;
   install-units)
     install_units
+    # The end of an install: the cluster is up, with whatever DNS k3s chose.
+    converge_cluster_dns
     ;;
   license)
     do_license "${2:-}" "${3:-}"
@@ -3984,6 +4325,9 @@ case "$MODE" in
     ;;
   host-facts)
     do_host_facts
+    ;;
+  dns-upstream)
+    do_dns_upstream
     ;;
   browser-egress)
     do_browser_egress "${2:-}"
@@ -3995,6 +4339,6 @@ case "$MODE" in
     converge_public_ingress_env
     ;;
   *)
-    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | browser-egress consume-trigger|refresh|show | public-ingress)"
+    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | dns-upstream | browser-egress consume-trigger|refresh|show | public-ingress)"
     ;;
 esac

@@ -53,6 +53,10 @@
 #   /opt/suite366/switch-model.sh publish-state  refresh state.json for the app
 #   /opt/suite366/switch-model.sh consume-trigger  run the switch the app asked for
 #   /opt/suite366/switch-model.sh install-units  (re)install the .path unit
+#   /opt/suite366/switch-model.sh recover        what the box runs at every start:
+#                                                finish the switch a restart cut
+#                                                short, or clear a "running" that
+#                                                nothing is running any more
 #   /opt/suite366/switch-model.sh converge       make the host side match the
 #                                                files present WITHOUT changing
 #                                                the model: fill llm/.env from the
@@ -95,6 +99,23 @@ LLM_STATE_DIR="${LLM_STATE_DIR:-$DATA_DIR/llm-state}"
 STATE_JSON="$LLM_STATE_DIR/state.json"
 TRIGGER="$LLM_STATE_DIR/switch-requested"
 APP_GID=1001
+# A switch takes minutes to an hour, and the box can be restarted under it: the
+# admin's own reboot button did it on promaxgb10-6452 (2026-11-25), 14 minutes
+# into a switch. The script died with .env on the new profile, values.yaml on
+# the old one, and state.json saying "running" — for six days, since nothing
+# read it again. Three root-only files beside .env carry a switch across that:
+#   .switch-pending     the switch in flight (target, who asked, when, whether
+#                       the swappiness file existed). Written before anything
+#                       moves, removed when the switch ends either way. One
+#                       left at boot is a switch to finish: `recover`.
+#   .env.before-switch  what a rollback restores. Was a mktemp under /tmp,
+#                       which a reboot empties.
+#   .switch.lock        held (flock) for as long as a switch or a converge
+#                       runs: one at a time, and how anyone tells a live
+#                       "running" from one a dead run left in state.json.
+PENDING="$LLM_DIR/.switch-pending"
+ENV_BACKUP="$LLM_DIR/.env.before-switch"
+SWITCH_LOCK="$LLM_DIR/.switch.lock"
 
 c_b="\033[1m"; c_g="\033[32m"; c_y="\033[33m"; c_r="\033[31m"; c_0="\033[0m"
 log()  { printf "${c_g}==>${c_0} ${c_b}%s${c_0}\n" "$*"; }
@@ -128,6 +149,7 @@ app_has_local_provider() {
 }
 
 DRY_RUN=0
+RESUMING=0
 TARGET=""
 for arg in "$@"; do
   case "$arg" in
@@ -543,6 +565,61 @@ publish_state() { # publish_state [SWITCH_STATUS] [TARGET] [MESSAGE]
   chmod 0644 "$tmp"; mv -f "$tmp" "$STATE_JSON"
 }
 
+take_switch_lock() { # -> 0: ours until this process exits; 1: another run holds it
+  exec 8>>"$SWITCH_LOCK"
+  flock -n 8
+}
+
+# The units the app's request and a restart of the box go through. ONE
+# template, written by install-units and by converge.
+install_switch_units() {
+  ensure_state_dir
+  cat > "$SYSTEMD_DIR/suite366-llm-switch.service" <<EOF
+[Unit]
+Description=Suite 366 — switch the generative model (triggered from the app UI)
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$DATA_DIR/switch-model.sh consume-trigger
+TimeoutStartSec=0
+EOF
+  cat > "$SYSTEMD_DIR/suite366-llm-switch.path" <<EOF
+[Unit]
+Description=Suite 366 — watch for model-switch requests from the app
+
+[Path]
+PathExists=$TRIGGER
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  # After the stack is back (suite366-vllm.service) and the cluster answers
+  # (k3s.service is Type=notify): the resumed switch recreates the engine and
+  # rolls the release. Not --now: there is nothing to recover from on a box
+  # that is up, and install-units / converge publish the state themselves.
+  cat > "$SYSTEMD_DIR/suite366-llm-switch-recover.service" <<EOF
+[Unit]
+Description=Suite 366 — finish the model switch a restart of the box interrupted
+After=docker.service suite366-vllm.service k3s.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$DATA_DIR/switch-model.sh recover
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now suite366-llm-switch.path >/dev/null 2>&1 \
+    || warn "could not enable the switch path unit (systemd offline?)."
+  systemctl enable suite366-llm-switch-recover.service >/dev/null 2>&1 \
+    || warn "could not enable the switch recovery unit (systemd offline?)."
+}
+
 case "$TARGET" in
   install-vllm-unit)
     [[ $EUID -eq 0 || "${SWITCH_MODEL_SELFTEST:-0}" == 1 ]] || die "run me as root."
@@ -555,6 +632,8 @@ case "$TARGET" in
     [[ $EUID -eq 0 || "${SWITCH_MODEL_SELFTEST:-0}" == 1 ]] || die "run me as root."
     command -v docker >/dev/null || die "docker not found."
     [[ -f "$LLM_DIR/docker-compose.yml" ]] || die "$LLM_DIR/docker-compose.yml missing."
+    take_switch_lock \
+      || die "a model switch is running on this box — converge once it is over (state: $STATE_JSON)."
     log "Converging the host side of the vLLM stack (no model change)"
     TARGET_LABEL="$CUR_PROFILE"
     prof="$CUR_PROFILE"
@@ -636,31 +715,7 @@ case "$TARGET" in
     prune_images || true
     # The app-trigger unit and state.json, exactly as install-units does.
     TARGET=install-units
-    ensure_state_dir
-    cat > "$SYSTEMD_DIR/suite366-llm-switch.service" <<EOF
-[Unit]
-Description=Suite 366 — switch the generative model (triggered from the app UI)
-After=docker.service
-Wants=docker.service
-
-[Service]
-Type=oneshot
-ExecStart=$DATA_DIR/switch-model.sh consume-trigger
-TimeoutStartSec=0
-EOF
-    cat > "$SYSTEMD_DIR/suite366-llm-switch.path" <<EOF
-[Unit]
-Description=Suite 366 — watch for model-switch requests from the app
-
-[Path]
-PathExists=$TRIGGER
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload
-    systemctl enable --now suite366-llm-switch.path >/dev/null 2>&1 \
-      || warn "could not enable the switch path unit (systemd offline?)."
+    install_switch_units
     publish_state idle
     log "Host side converged on profile $prof ($LLM_P_MODEL${LLM_P_STT_MODEL:+ + $LLM_P_STT_MODEL}$( [[ "$LLM_P_EMBED" == "1" ]] || printf ', alone: no embeddings' ))."
     exit 0 ;;
@@ -670,31 +725,7 @@ EOF
     exit 0 ;;
   install-units)
     [[ $EUID -eq 0 ]] || die "run me as root."
-    ensure_state_dir
-    cat > "$SYSTEMD_DIR/suite366-llm-switch.service" <<EOF
-[Unit]
-Description=Suite 366 — switch the generative model (triggered from the app UI)
-After=docker.service
-Wants=docker.service
-
-[Service]
-Type=oneshot
-ExecStart=$DATA_DIR/switch-model.sh consume-trigger
-TimeoutStartSec=0
-EOF
-    cat > "$SYSTEMD_DIR/suite366-llm-switch.path" <<EOF
-[Unit]
-Description=Suite 366 — watch for model-switch requests from the app
-
-[Path]
-PathExists=$TRIGGER
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload
-    systemctl enable --now suite366-llm-switch.path >/dev/null 2>&1 \
-      || warn "could not enable the switch path unit (systemd offline?)."
+    install_switch_units
     publish_state idle
     info "App-trigger unit armed (watching $TRIGGER)."
     exit 0 ;;
@@ -721,6 +752,40 @@ EOF
     fi
     info "request from ${REQUESTED_BY:-unknown}: switch to $want"
     TARGET="$want"
+    ;;
+  recover)
+    [[ $EUID -eq 0 || "${SWITCH_MODEL_SELFTEST:-0}" == 1 ]] || die "run me as root."
+    take_switch_lock || { info "a switch is running — nothing to recover."; exit 0; }
+    if [[ -f "$PENDING" && ! -L "$PENDING" ]]; then
+      want="$(sed -n 1p "$PENDING" | tr -dc 'a-z0-9-' | head -c 32)"
+      REQUESTED_BY="$(sed -n 2p "$PENDING" | tr -d '\r\n' | head -c 200)"
+      if ! llm_profile_known "$want"; then
+        # A profile this host layer no longer has: nothing to finish.
+        rm -f "$PENDING" "$ENV_BACKUP"
+        publish_state error "$want" "the switch to $want was interrupted and cannot be finished: this box no longer has that profile"
+        die "pending switch to an unknown profile '$want' — dropped."
+      fi
+      log "A switch to $want was interrupted (asked by ${REQUESTED_BY:-the operator}, started $(sed -n 3p "$PENDING" | head -c 40)) — finishing it"
+      # The API server, for the app version and the release roll further down.
+      if command -v k3s >/dev/null 2>&1; then
+        for _ in $(seq 60); do kc get --raw /readyz >/dev/null 2>&1 && break; sleep 5; done
+      fi
+      RESUMING=1
+      TARGET="$want"
+    else
+      # No switch in flight. A "running" still in state.json is one a dead run
+      # left there (a converge cut by the restart, or a switch from before this
+      # script kept a record): say so instead of spinning in the app for ever.
+      if [[ -f "$STATE_JSON" && ! -L "$STATE_JSON" ]] \
+         && grep -q '"switch": *{"status": *"running"' "$STATE_JSON" 2>/dev/null; then
+        was="$(sed -n 's/.*"switch": *{"status": *"running", *"target": *"\([a-z0-9-]*\)".*/\1/p' "$STATE_JSON" | head -1)"
+        publish_state error "$was" "the operation${was:+ on $was} was interrupted by a restart of the box and was not finished — ask for it again"
+        warn "state.json said \"running\"${was:+ ($was)} with nothing running — marked as interrupted."
+      else
+        info "nothing to recover."
+      fi
+      exit 0
+    fi
     ;;
   list)
     printf '%-14s %-34s %s\n' PROFILE MODEL NOTES
@@ -760,7 +825,10 @@ esac
 llm_profile_known "$TARGET" || die "unknown profile '$TARGET'. Known: $LLM_PROFILES (see '$0 list')."
 llm_profile_apply "$TARGET" "$ENGINE_IMAGE" "$FLASH_NEXT_IMAGE"
 
-[[ "$DRY_RUN" == 1 || $EUID -eq 0 ]] || die "run me as root (docker, k3s and $DATA_DIR are root-only)."
+# SWITCH_MODEL_SELFTEST: tools/test-switch-interrupt.sh runs a real switch as a
+# user, with docker, helm, k3s, systemctl and sysctl stubbed.
+[[ "$DRY_RUN" == 1 || $EUID -eq 0 || "${SWITCH_MODEL_SELFTEST:-0}" == 1 ]] \
+  || die "run me as root (docker, k3s and $DATA_DIR are root-only)."
 
 log "Switching the generative model: ${CUR_PROFILE:-unknown} -> $TARGET"
 info "model      $CUR_MODEL -> $LLM_P_MODEL"
@@ -971,6 +1039,14 @@ export KUBECONFIG="$KUBECONFIG_PATH"
 command -v docker >/dev/null || die "docker not found."
 [[ -f "$LLM_DIR/docker-compose.yml" ]] || die "$LLM_DIR/docker-compose.yml missing."
 
+# --- one switch at a time -------------------------------------------------------
+# `recover` already holds the lock. Refused without touching state.json: it
+# belongs to the run that is in progress.
+if [[ "$RESUMING" != 1 ]]; then
+  take_switch_lock \
+    || die "another model switch (or a converge) is running on this box — wait for it to end: $0 status"
+fi
+
 # --- 0. the room the first start needs ---------------------------------------
 # Before the build and before .env moves: a refusal here leaves the box exactly
 # as it was, and the app's UI learns why through state.json.
@@ -983,16 +1059,55 @@ else
       then re-run: $0 $TARGET"
 fi
 
+# --- a run that is cut short says so --------------------------------------------
+# The reboot button, a `systemctl stop`, Ctrl-C. systemd stops this unit BEFORE
+# docker at shutdown (After=docker.service), so the state can still be
+# published; bash runs the trap once the command in progress has died with the
+# rest of the control group. What the message promises depends on how far the
+# run got: with the record below written, the next start of the box finishes it.
+on_interrupt() {
+  trap - TERM INT HUP
+  if [[ -f "$PENDING" ]]; then
+    publish_state error "$TARGET" "the switch to $TARGET was interrupted before its end — it is finished when the box starts again" || true
+  else
+    publish_state error "$TARGET" "the switch to $TARGET was interrupted before anything changed — ask for it again" || true
+  fi
+  exit 143
+}
+trap on_interrupt TERM INT HUP
+
 # --- 1. the images this profile needs ----------------------------------------
 # A build stops the running engines first (see build_with_engines_down): the
 # only thing the previous model can do for the build is to get out of its way.
 build_with_engines_down "$TARGET" \
   || die "The $TARGET image could not be built; the previous engines were brought back. See the build output above."
 
-# --- 2. .env, with the previous one kept for the rollback ---------------------
-ENV_BACKUP="$(mktemp)"; cp "$ENV_FILE" "$ENV_BACKUP"
+# --- the record of the switch in flight ----------------------------------------
+# From here .env moves, and the box is mid-switch until the last line of this
+# script. Whatever ends the run early — the reboot button, a power cut, a kill
+# — leaves this file, and the next start of the box finishes the job
+# (`recover`). Not before the build: a build that fails or is cut has changed
+# nothing, and the stack comes back on the previous profile by itself.
 SYSCTL_WAS_PRESENT=0
 if [[ -f "$VLLM_SYSCTL_FILE" ]]; then SYSCTL_WAS_PRESENT=1; fi
+if [[ "$RESUMING" == 1 ]]; then
+  # What the interrupted run recorded, not what it left behind.
+  if [[ "$(sed -n 4p "$PENDING")" == 0 ]]; then SYSCTL_WAS_PRESENT=0; fi
+else
+  # A rollback point from a run nobody resumed describes a box that is gone.
+  rm -f "$ENV_BACKUP"
+  ( umask 077; printf '%s\n%s\n%s\n%s\n' "$TARGET" "$REQUESTED_BY" "$(date -Is)" "$SYSCTL_WAS_PRESENT" > "$PENDING" )
+fi
+
+# --- 2. .env, with the previous one kept for the rollback ---------------------
+# A resumed switch keeps the copy the interrupted run made: .env has moved
+# since, and that copy is the only record of where the box started. Without one
+# (the engine was already healthy when the run was cut), .env as it is now is
+# all there is to come back to.
+if [[ "$RESUMING" != 1 || ! -f "$ENV_BACKUP" ]]; then
+  ( umask 077; cp "$ENV_FILE" "$ENV_BACKUP" )
+fi
+PREV_PROFILE="$(sed -n 's/^LLM_PROFILE=//p' "$ENV_BACKUP" | head -1)"
 
 set_env LLM_PROFILE      "$TARGET"
 set_env LLM_MODEL        "$LLM_P_MODEL"
@@ -1017,14 +1132,17 @@ else
 fi
 
 rollback() {
-  warn "Rolling back to ${CUR_PROFILE:-the previous configuration}."
+  warn "Rolling back to ${PREV_PROFILE:-the previous configuration}."
   cp "$ENV_BACKUP" "$ENV_FILE"
   if [[ "$SYSCTL_WAS_PRESENT" == 0 ]]; then rm -f "$VLLM_SYSCTL_FILE"; fi
   # The whole stack, not just vllm-llm: the restored .env decides whether the
   # side engines (taken down above when the target had no room for them) come
   # back with the previous engine.
   ( cd "$LLM_DIR" && docker compose up -d >/dev/null 2>&1 ) || true
-  publish_state error "$TARGET" "the $TARGET engine did not come up; rolled back to ${CUR_PROFILE:-the previous model}"
+  # The switch is over: nothing for the next start to finish.
+  rm -f "$PENDING" "$ENV_BACKUP"
+  trap - TERM INT HUP
+  publish_state error "$TARGET" "the $TARGET engine did not come up; rolled back to ${PREV_PROFILE:-the previous model}"
   die "The $TARGET engine did not come up. The chart and the database were NOT touched, so the box is back where it started. Logs: docker logs suite366-vllm-llm"
 }
 
@@ -1238,6 +1356,8 @@ PYW
   rm -f "$wav"
 fi
 
+rm -f "$PENDING"
+trap - TERM INT HUP
 publish_state success "$TARGET" "now serving $LLM_P_MODEL${STT_SERVED:+ + $STT_SERVED for transcription}${EMBED_SERVED:+ + $EMBED_SERVED for embeddings}"
 set -e
 log "Now serving $LLM_P_MODEL ($TARGET)${STT_SERVED:+ with $STT_SERVED for transcription}${EMBED_SERVED:+ and $EMBED_SERVED for embeddings}."

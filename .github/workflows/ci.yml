@@ -104,6 +104,16 @@ jobs:
       # the roll fails, the box's own address following a DHCP change.
       - name: Agents' browser intranet sites (from the app) self-test
         run: ./tools/test-browser-egress.sh
+      # A model switch cut by the reboot button left the app on a spinner for
+      # six days (promaxgb10-6452, 2026-11-25): SIGTERM and SIGKILL mid-switch,
+      # the resume at the next start, the rollback of a resumed switch, the lock.
+      - name: Model switch interrupted by a restart self-test
+        run: ./tools/test-switch-interrupt.sh
+      # CoreDNS forwarded everything to 8.8.8.8 (k3s's fallback) and leaked the
+      # names of the cluster's services with the LAN's search domain appended.
+      # Also the apply.json a restart leaves on "running".
+      - name: Cluster DNS upstream + filter self-test
+        run: ./tools/test-cluster-dns.sh
       # The trust bootstrap: the signing key is embedded and always present, no
       # root code runs on TLS alone, check never refreshes the updater, helm is pinned.
       - name: Trust bootstrap self-test
