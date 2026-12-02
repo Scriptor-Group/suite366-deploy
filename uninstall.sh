@@ -204,6 +204,16 @@ remove_systemd_units() {
     suite366-avahi-aliases.service
     suite366-backup.timer
     suite366-backup.service
+    suite366-backup-run.path
+    suite366-backup-run.service
+    suite366-backup-test.path
+    suite366-backup-test.service
+    suite366-backup-configure.path
+    suite366-backup-configure.service
+    suite366-backup-ack-key.path
+    suite366-backup-ack-key.service
+    suite366-backup-rotate-key.path
+    suite366-backup-rotate-key.service
     suite366-vllm.service
     suite366-net.service
   )
