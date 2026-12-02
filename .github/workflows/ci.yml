@@ -114,6 +114,10 @@ jobs:
       # Also the apply.json a restart leaves on "running".
       - name: Cluster DNS upstream + filter self-test
         run: ./tools/test-cluster-dns.sh
+      # The customer's router stopped answering DNS for seven hours: tunnel and
+      # heartbeat down while the network worked (gb10-f95fb1, 2026-12-02).
+      - name: DNS fallback while the LAN's resolver is dead self-test
+        run: ./tools/test-dns-fallback.sh
       # The trust bootstrap: the signing key is embedded and always present, no
       # root code runs on TLS alone, check never refreshes the updater, helm is pinned.
       - name: Trust bootstrap self-test

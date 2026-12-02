@@ -75,6 +75,10 @@
 #                   interface ($DATA_DIR/dns/resolv.conf, read by the kubelet),
 #                   and restart CoreDNS when they changed. Run before k3s at
 #                   boot and whenever systemd-resolved rewrites its list.
+#   dns-fallback    ask the LAN's DNS servers for one name; after a few checks
+#                   where none answers, add public resolvers to systemd-resolved
+#                   (a drop-in in /run), and take them away once the LAN's
+#                   answer again. Run every minute by suite366-dns-fallback.timer.
 #   public-ingress  converge the tunnel's Traefik entrypoint (suite366-public,
 #                 :8443, sets X-Suite366-Ingress: public) and publish
 #                 PUBLIC_INGRESS_PORT in update.env once it is live. `apply`
@@ -2661,6 +2665,174 @@ converge_cluster_dns() {
   [[ -z "$restart" ]] || restart_coredns "$restart"
 }
 
+# --- DNS: a fallback for when the LAN's resolver stops answering ------------------
+# Everything the box does outside starts with a lookup on the LAN's DNS server,
+# the one DHCP hands out: the tunnel (frpc looks up proxy.box.diwy.ai at every
+# reconnection), the heartbeat, the certificate, the backup, the update channel,
+# and through dns-upstream above, every pod. When that server dies, all of it
+# stops while the network itself works. Seen on gb10-f95fb1 (2026-12-02): the
+# customer's router refused port 53 from 05:10 to 12:45; the heartbeat went
+# silent, then the tunnel dropped and could not come back (`lookup
+# proxy.box.diwy.ai: i/o timeout`), while 1.1.1.1 and the proxy answered by
+# address.
+#
+# So a fallback, and only a fallback. `dns-fallback` runs every minute and asks
+# each of the LAN's servers for one name, directly. While one of them answers,
+# even NXDOMAIN, nothing changes: the customer's resolver stays the only one,
+# its intranet names and split-horizon answers stay exact, and no lookup goes to
+# a public resolver. After DNS_FALLBACK_DOWN_AFTER checks in a row where none
+# answers, and provided a fallback server does, a drop-in in /run gives
+# systemd-resolved the fallback servers as global servers. resolved then asks
+# them alongside the LAN's, and its rewritten list reaches CoreDNS through
+# dns-upstream. The drop-in goes once the LAN's servers have answered
+# DNS_FALLBACK_UP_AFTER checks in a row, and with the next boot (it lives in
+# /run): the customer's resolver always has the last word.
+#
+# The default servers are DNS4EU's unfiltered resolvers (operated in the EU, no
+# filtering, IPv4 and IPv6). DNS_FALLBACK_SERVERS in update.env replaces them;
+# `off` disables the fallback.
+DNS_FALLBACK_SERVERS="${DNS_FALLBACK_SERVERS:-86.54.11.100 86.54.11.200 2a13:1001::86:54:11:100 2a13:1001::86:54:11:200}"
+DNS_FALLBACK_DROPIN="${DNS_FALLBACK_DROPIN:-/run/systemd/resolved.conf.d/90-suite366-dns-fallback.conf}"
+DNS_FALLBACK_STATE="${DNS_FALLBACK_STATE:-/run/suite366/dns-fallback.state}"
+DNS_FALLBACK_DOWN_AFTER="${DNS_FALLBACK_DOWN_AFTER:-2}"
+DNS_FALLBACK_UP_AFTER="${DNS_FALLBACK_UP_AFTER:-3}"
+DNS_PROBE_TIMEOUT="${DNS_PROBE_TIMEOUT:-2}"
+DNS_PROBE_PORT="${DNS_PROBE_PORT:-53}"
+
+# The name asked: the host of the update channel, which every box needs anyway.
+dns_probe_name() {
+  local h="${DNS_PROBE_NAME:-}"
+  if [[ -z "$h" ]]; then h="${MANIFEST_URL:-}"; h="${h#*://}"; h="${h%%/*}"; h="${h%%:*}"; fi
+  if [[ ! "$h" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ || "$h" != *.* ]]; then
+    h="raw.githubusercontent.com"
+  fi
+  printf '%s' "$h"
+}
+
+# The servers the interfaces got (DHCP, or the customer's static setting), as
+# systemd-resolved holds them per link: never its global ones, where the
+# fallback itself goes.
+dns_lan_servers() { # -> addresses, one per line
+  local line a fb=" $DNS_FALLBACK_SERVERS "
+  {
+    if have resolvectl; then
+      resolvectl dns 2>/dev/null | while IFS= read -r line; do
+        [[ "$line" == Link\ * ]] || continue
+        for a in ${line#*:}; do printf '%s\n' "$a"; done
+      done
+    else
+      # shellcheck disable=SC2086
+      awk '$1 == "nameserver" { print $2 }' $DNS_SOURCES 2>/dev/null || true
+    fi
+  } | while read -r a; do
+    a="${a%%#*}"   # resolvectl prints a DNS-over-TLS server as address#name
+    case "$a" in ""|127.*|::1) continue ;; esac
+    case "$fb" in *" $a "*) continue ;; esac
+    printf '%s\n' "$a"
+  done | awk '!seen[$0]++'
+}
+
+# One query, straight to SERVER, bypassing resolved and its cache. "Answers"
+# means a reply: an address or NXDOMAIN. A timeout, a refused port, SERVFAIL or
+# REFUSED is a server that does not work.
+# The socket is connected: a refused port (the router of 2026-12-02) fails at
+# once instead of waiting out the timeout, and only that server's replies count.
+dns_server_answers() { # dns_server_answers SERVER NAME -> 0 when SERVER answers for NAME
+  python3 -I - "$1" "$2" "$DNS_PROBE_PORT" "$DNS_PROBE_TIMEOUT" >/dev/null 2>&1 <<'PY'
+import os, socket, struct, sys, time
+server, name = sys.argv[1], sys.argv[2]
+try:
+    port, timeout = int(sys.argv[3]), float(sys.argv[4])
+    query = struct.pack(">HHHHHH", int.from_bytes(os.urandom(2), "big"), 0x0100, 1, 0, 0, 0)
+    for label in name.rstrip(".").split("."):
+        if not 0 < len(label) < 64:
+            raise ValueError(name)
+        query += bytes([len(label)]) + label.encode("ascii")
+    query += b"\x00" + struct.pack(">HH", 1, 1)
+    family, _, _, _, address = socket.getaddrinfo(server, port, 0, socket.SOCK_DGRAM)[0]
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    sock.connect(address)
+    sock.send(query)
+    deadline = time.monotonic() + timeout
+    while True:
+        sock.settimeout(max(0.01, deadline - time.monotonic()))
+        reply = sock.recv(4096)
+        if len(reply) >= 12 and reply[:2] == query[:2] and reply[2] & 0x80:
+            break
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if (reply[3] & 0x0F) in (0, 3) else 1)
+PY
+}
+
+dns_any_answers() { # dns_any_answers NAME SERVER... -> 0 when one of them answers
+  local name="$1" s
+  shift
+  for s in "$@"; do dns_server_answers "$s" "$name" && return 0; done
+  return 1
+}
+
+dns_fallback_set() { # dns_fallback_set on|off REASON
+  local tmp
+  if [[ "$1" == on ]]; then
+    mkdir -p "$(dirname "$DNS_FALLBACK_DROPIN")"
+    tmp="$(mktemp "$DNS_FALLBACK_DROPIN.XXXXXX")" || { warn "dns: cannot write $DNS_FALLBACK_DROPIN."; return 0; }
+    printf '%s\n' \
+      "# Suite 366 (update.sh dns-fallback): $2." \
+      "# Removed once the LAN's DNS answers again, and at the next boot." \
+      "[Resolve]" \
+      "DNS=$DNS_FALLBACK_SERVERS" > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$DNS_FALLBACK_DROPIN"
+  else
+    rm -f "$DNS_FALLBACK_DROPIN"
+  fi
+  systemctl try-reload-or-restart systemd-resolved >/dev/null 2>&1 \
+    || warn "dns: could not reload systemd-resolved."
+  warn "dns: fallback resolvers $1 ($2)."
+  logger -t suite366-update "dns: fallback resolvers $1 ($2)" 2>/dev/null || true
+}
+
+# `dns-fallback`, every minute (suite366-dns-fallback.timer). The counters live
+# in /run with the drop-in: a boot starts from the LAN's servers again.
+do_dns_fallback() {
+  local name lan=() down=0 up=0 active=0 k v
+  [[ -f "$DNS_FALLBACK_DROPIN" ]] && active=1
+  if [[ "$DNS_FALLBACK_SERVERS" == off ]]; then
+    if (( active )); then dns_fallback_set off "disabled in update.env"; fi
+    return 0
+  fi
+  have python3 || { warn "dns: python3 missing, no DNS fallback."; return 0; }
+  [[ "$DNS_FALLBACK_DOWN_AFTER" =~ ^[1-9][0-9]?$ ]] || DNS_FALLBACK_DOWN_AFTER=2
+  [[ "$DNS_FALLBACK_UP_AFTER" =~ ^[1-9][0-9]?$ ]] || DNS_FALLBACK_UP_AFTER=3
+  name="$(dns_probe_name)"
+  mapfile -t lan < <(dns_lan_servers)
+  if [[ -f "$DNS_FALLBACK_STATE" && ! -L "$DNS_FALLBACK_STATE" ]]; then
+    while IFS='=' read -r k v; do
+      [[ "$v" =~ ^[0-9]{1,3}$ ]] || continue
+      case "$k" in down) down=$v ;; up) up=$v ;; esac
+    done < "$DNS_FALLBACK_STATE"
+  fi
+  if (( ${#lan[@]} > 0 )) && dns_any_answers "$name" "${lan[@]}"; then
+    up=$(( up < 999 ? up + 1 : up )); down=0
+    if (( active && up >= DNS_FALLBACK_UP_AFTER )); then
+      dns_fallback_set off "the LAN's DNS (${lan[*]}) answers again"
+    fi
+  else
+    down=$(( down < 999 ? down + 1 : down )); up=0
+    if (( ! active && down >= DNS_FALLBACK_DOWN_AFTER )); then
+      # shellcheck disable=SC2086
+      if dns_any_answers "$name" $DNS_FALLBACK_SERVERS; then
+        dns_fallback_set on "the LAN's DNS (${lan[*]:-none}) has not answered for $down checks"
+      else
+        info "dns: neither the LAN's DNS nor the fallback resolvers answer (no Internet?): nothing changed."
+      fi
+    fi
+  fi
+  mkdir -p "$(dirname "$DNS_FALLBACK_STATE")"
+  printf 'down=%s\nup=%s\n' "$down" "$up" > "$DNS_FALLBACK_STATE"
+}
+
 # --- k3s: a PID ceiling per pod -----------------------------------------------
 # Kubernetes has no per-container equivalent of the Docker driver's
 # BROWSER_PIDS_LIMIT: the cap is the kubelet's podPidsLimit, which lib/k3s.sh
@@ -3156,6 +3328,30 @@ PathChanged=/run/systemd/resolve/resolv.conf
 [Install]
 WantedBy=multi-user.target
 EOF
+  # The DNS fallback (see do_dns_fallback): one check a minute, from boot on.
+  cat > "$SYSTEMD_DIR/suite366-dns-fallback.service" <<EOF
+[Unit]
+Description=Suite 366 — fall back on public resolvers while the LAN's DNS does not answer
+After=systemd-resolved.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-$DATA_DIR/update.env
+ExecStart=$DATA_DIR/update.sh dns-fallback
+TimeoutStartSec=60
+EOF
+  cat > "$SYSTEMD_DIR/suite366-dns-fallback.timer" <<EOF
+[Unit]
+Description=Suite 366 — check the LAN's DNS every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOF
   if [[ -d "$NM_DISPATCHER_DIR" ]]; then
     cat > "$NM_DISPATCHER_DIR/90-suite366-host-facts" <<EOF
 #!/bin/sh
@@ -3184,6 +3380,7 @@ EOF
   systemctl start --no-block suite366-browser-egress-refresh.service >/dev/null 2>&1 || true
   systemctl enable suite366-dns-upstream.service >/dev/null 2>&1 || true
   systemctl enable --now suite366-dns-upstream.path >/dev/null 2>&1 || true
+  systemctl enable --now suite366-dns-fallback.timer >/dev/null 2>&1 || true
   # Belt and braces for a systemd that could not start the booted unit (or a
   # stub): the app must find power.json after install-units, whatever happened.
   published_ok "$POWER_JSON" || write_power_json idle
@@ -4329,6 +4526,9 @@ case "$MODE" in
   dns-upstream)
     do_dns_upstream
     ;;
+  dns-fallback)
+    do_dns_fallback
+    ;;
   browser-egress)
     do_browser_egress "${2:-}"
     ;;
@@ -4339,6 +4539,6 @@ case "$MODE" in
     converge_public_ingress_env
     ;;
   *)
-    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | dns-upstream | browser-egress consume-trigger|refresh|show | public-ingress)"
+    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | dns-upstream | dns-fallback | browser-egress consume-trigger|refresh|show | public-ingress)"
     ;;
 esac

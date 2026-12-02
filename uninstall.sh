@@ -193,6 +193,8 @@ remove_systemd_units() {
   log "systemd units"
   local units=(
     suite366-update.timer
+    suite366-dns-fallback.timer
+    suite366-dns-fallback.service
     suite366-dns-upstream.path
     suite366-dns-upstream.service
     suite366-update-apply.path
@@ -216,6 +218,12 @@ remove_systemd_units() {
   done
   systemctl daemon-reload
   systemctl reset-failed 2>/dev/null || true
+  # The DNS fallback's drop-in (update.sh dns-fallback), if it was on.
+  if [[ -f /run/systemd/resolved.conf.d/90-suite366-dns-fallback.conf ]]; then
+    rm -f /run/systemd/resolved.conf.d/90-suite366-dns-fallback.conf /run/suite366/dns-fallback.state
+    systemctl try-reload-or-restart systemd-resolved >/dev/null 2>&1 || true
+    info "removed the DNS fallback resolvers"
+  fi
 }
 
 # --- 2. vLLM Docker stack ----------------------------------------------------
