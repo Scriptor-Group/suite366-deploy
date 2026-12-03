@@ -1,15 +1,15 @@
 {
   "channel": "stable",
-  "chart_version": "0.12.0",
-  "app_version": "1.35.1",
+  "chart_version": "0.12.1",
+  "app_version": "1.37.0",
   "vllm_image": "ghcr.io/scriptor-group/suite-366-vllm:v0.30.0-u1",
   "updater_sha256": "b0807d65d33b30b17436e66e1d2eeceb389baa7bb256fea38e2b1bc0cf061e1f",
   "backup_sha256": "67a0e49c61daef3c5de8203f3551bb385fe007936bfac9f725ba1cbd65601f1b",
   "host_layer_sha256": "1fbb4fa2a37b1ee7da64fdfa761f7ebde0baca68498963616b14dd3c038af35f",
-  "serial": "1796213945",
-  "expires": "2027-12-02T12:19:06Z",
+  "serial": "1796320991",
+  "expires": "2027-12-03T18:03:11Z",
   "restic_version": "0.19.1",
   "restic_sha256_arm64": "a5f64aaab53d51e311fa3829124c5b703f2d14cf187d8640b6be3b2b49376465",
   "restic_sha256_amd64": "f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c",
-  "notes": "Suite 366 1.35.1, chart 0.12.0. Agents' browser: an administrator of the box can now open internal sites of your network to it, in DIWY box > Agent browser (a name pinned to a network, or a network alone). Only private networks are accepted and the box itself stays out of reach. Meetings and voice rooms: a shared whiteboard. Chat and Pages: nine new kinds of live cards (a CRM item, todos, a workflow, a page, a meeting, a media player with its transcript, the knowledge graph, a calendar, a draft to validate). Drive: Move to also offers Copy. Chat: a member card, and the search results and pinned messages scroll past the first ones. Agents: a tool to move pages, and required parameters are checked before a tool runs. Updating restarts the application (no database migration); the AI models keep running."
+  "notes": "Suite 366 1.37.0, chart 0.12.1. Box: the application no longer needs Internet for its own resources, an update shows its progress step by step, and support access can be opened from the box console. Redis repairs itself after a power cut instead of failing to start. Agents: human validation of the tools of external MCP servers, MCP servers in workflows, a Synology NAS connector (private addresses allowed on a box), reasoning effort set per agent, documents written by agents kept in a new Artifacts space in Pages. Drive: a document template engine. Chat: tables and task lists in the composer, a / menu, artifacts shown as cards, a /todo command. CRM and Pages: ownership transfer, spreadsheet-like keyboard entry and new view filters in the CRM table. Updating restarts the application and applies 7 database migrations; the AI models keep running."
 }
