@@ -154,7 +154,7 @@ RELEASE="${RELEASE:-drive}"
 #   rallm       the same 27B fine-tuned by Devana for the Suite 366 assistant
 #               (tool use) — same context, speed and memory as qwen27b
 #   qwen4       MoE 35B-A3B FP8 — 262k context, ~40 t/s, light reasoning for
-#               agents, 11 GiB of headroom, vLLM's own Qwen4 image
+#               agents, 7-8 GiB of headroom, vLLM's own Qwen4 image
 #   orcasaq     dense 27B EXL3  — 262k context, ~38 t/s, 12 GB of weights
 #   flash-next  MoE 176B-A6B    — 131k context, ~30 t/s, runs at the memory wall
 #   gemma       MoE 26B-A4B     — 262k context, ~30 t/s, what the appliance shipped with

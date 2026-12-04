@@ -396,7 +396,7 @@ changes it afterwards without a reinstall.
 | Decode, French prose | 19-20 t/s | as `qwen27b` (23.7 t/s against 23.5, same box, same day) | 38-41 t/s | 38.1 t/s | 31 t/s alone, ~75 t/s over 8 streams | 26.7 t/s | 28-30 t/s |
 | Decode, code | ~30 t/s | as `qwen27b` (30.5 t/s against 32.6) | 56-59 t/s | 45.0 t/s | 42 t/s | 34.9 t/s | not measured |
 | Prefill | 69k in 49 s (1,400 tok/s) | as `qwen27b` (30k in 15.5 s against 14.7) | 19k in 4.2 s (4,600 tok/s) | 23k in 22.5 s (1,014 tok/s) | 35k in 34 s; 242k in 410 s | 69k in 33 s | 62k in 65 s |
-| Swap in use, idle | 0 | 0 | not measured (the test box was not restarted first) | 0 | 0 | 7-10 GiB | 3 GiB (with transcription) |
+| Swap in use, idle | 0 | 0 | 6.5 GiB, cold pages of the engines (the test box was not restarted first) | 0 | 0 | 7-10 GiB | 3 GiB (with transcription) |
 | vLLM | the unified image (v0.30.0 + `llm/unified/`) | the unified image | vLLM's Qwen4 image (a development build), pinned by digest, pulled | the unified image | the unified image | v0.29.0 + `llm/flash-next/`, built on the box | the unified image |
 | Vision | yes | yes (the base model's tower, outside the fine-tune's evaluation) | yes | no (text-only checkpoint) | no | yes | yes |
 | Embeddings | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | **none** (its memory is the KV cache) | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B |
@@ -458,7 +458,10 @@ checkpoint and requantises its routed experts to MXFP4 when they load. As
 shipped they take 37.4 GiB and the box is ~2 GiB short of a 1M-token KV cache
 next to the embed and the transcription engine; in MXFP4 they take 24.0 GiB and
 it fits: 14 GiB of fp8 KV, 1,066,531 tokens, 4.07 full 262k requests for the six
-seats, the box at 110/121 GiB with 10.8-11.4 GiB available under load. Two
+seats. It fits tightly: after a real switch on a Spark that had served all day,
+113/121 GiB used, 7.4-8.3 GiB available under load, 6.5 GiB of swap in use
+(cold pages of the three engines) and no memory pressure, where `qwen27b` left
+29 GiB available on that box an hour earlier. Two
 things set it apart from the other profiles. The checkpoint brings Python that
 vLLM runs (`--trust-remote-code`: its tokenizer and its processor), so the
 profile pins ONE revision of it and serves that snapshot from the disk by its
@@ -480,10 +483,14 @@ takes `low`, `high` and `xhigh`; `medium` is refused, the app sends `high`
 instead. Decode: 38-41 t/s on French prose and 56-59 on code, 145 t/s over six
 streams; a 19k-token prompt is read in 4.2 s (4,600 tok/s). The recipe is
 serving 201 s after the container starts with the compile caches warm, 115 s
-of it reading and requantising the weights.
+of it reading and requantising the weights; 255 s on the first start of a real
+switch (cold caches), the whole switch taking 7 min 20 s with the model
+already on the disk. The bench replayed against that production engine gave
+the same figures as the test runs: agents 0.96 with `low`, 12 s a scenario,
+37-41 t/s on prose, 145 t/s over six streams.
 It is not the default, for four reasons that are all about age: a model one day
-old, a development build of vLLM outside the unified image, 11 GiB of headroom
-where `qwen27b` leaves 34, and one afternoon of one bench. The first start
+old, a development build of vLLM outside the unified image, 7-8 GiB of headroom
+where `qwen27b` leaves 29, and one afternoon of one bench. The first start
 downloads 57 GB; the Hub served that repository at 5-8 MiB/s the day it came
 out, and a switch waits an hour for the engine before it rolls back — the
 download resumes where it stopped on the next try.
