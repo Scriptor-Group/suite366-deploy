@@ -258,10 +258,15 @@ llm_profile_apply() {
       # The KV cache is sized in BYTES by the recipe (14 GiB of fp8 = 1,066,531
       # tokens = 4.07x a full 262k request), so this share only has to clear
       # vLLM's start-up check (free memory >= share x total), as for the
-      # transcription engine. Measured with both side engines up: 110/121 GiB
-      # used, 10.8-11.4 GiB available under load, no swap — less headroom than
-      # qwen27b (34 GiB free), which is the price of 24 GiB of weights and of
-      # the n-gram table in host memory.
+      # transcription engine. Measured with both side engines up, after a
+      # real `switch-model.sh qwen4` on a Spark that had served all day:
+      # 113/121 GiB used, 7.4-8.3 GiB available under load, 6.5 GiB of swap in
+      # use (cold pages of the three engines) and no memory pressure. Far less
+      # headroom than qwen27b (29 GiB available on that box an hour earlier):
+      # the price of 24 GiB of weights, 14 GiB of KV and the n-gram table in
+      # host memory (32 GiB of shared memory). The afternoon's test runs read
+      # 10.8-12.7 GiB available with 9 GiB in swap: the same total, more of it
+      # swapped out.
       LLM_P_GPU_MEM_UTIL="0.45"
       # Served at 262k like the 27B, for the same six seats: the model reads
       # up to 1M tokens, but one such request would be the whole KV cache.
@@ -435,7 +440,7 @@ llm_profile_summary() { # llm_profile_summary KEY
   case "$1" in
     qwen27b)    printf 'dense 27B, NVFP4 — 262k context, ~20 t/s, real headroom' ;;
     rallm)      printf 'dense 27B, NVFP4 — qwen27b fine-tuned by Devana for the Suite 366 assistant (tool use), same context, speed and memory' ;;
-    qwen4)      printf 'MoE 35B-A3B, FP8 with MXFP4 experts — 262k context, ~40 t/s, agents reason lightly and still answer ~3x faster than qwen27b, 11 GiB of headroom, own image (vLLM development build)' ;;
+    qwen4)      printf 'MoE 35B-A3B, FP8 with MXFP4 experts — 262k context, ~40 t/s, agents reason lightly and still answer ~3x faster than qwen27b, 7-8 GiB of headroom, own image (vLLM development build)' ;;
     orcasaq)    printf 'dense 27B, 3.2-bit EXL3 — 262k context, ~38 t/s, 12 GB of weights' ;;
     orcasaq-batch) printf 'the same 27B EXL3 ALONE on the box — 8 parallel requests of 262k (1.9M tokens of KV), no embeddings, no transcription' ;;
     flash-next) printf 'MoE 176B-A6B — 131k context, ~30 t/s, n-gram table on the NVMe, no memory headroom, own image (vLLM 0.29)' ;;
