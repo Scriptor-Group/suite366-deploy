@@ -3,7 +3,7 @@
 # Self-test of the model-profile machinery — no hardware, no network, no Docker.
 #
 # What it actually guards:
-#   • the six profiles resolve to the model, image and budgets that were
+#   • the seven profiles resolve to the model, image and budgets that were
 #     measured, and nothing silently shares a value it should not;
 #   • llm/serve-llm.sh builds the right flag set per profile, and refuses an
 #     unknown one instead of serving something arbitrary;
@@ -41,8 +41,8 @@ head_ "llm/profiles.sh"
 # shellcheck disable=SC1091
 source "$REPO_ROOT/llm/profiles.sh"
 
-check "les six profils sont déclarés" "$LLM_PROFILES" "qwen27b rallm orcasaq orcasaq-batch flash-next gemma"
-for p in qwen27b rallm orcasaq orcasaq-batch flash-next gemma; do
+check "les sept profils sont déclarés" "$LLM_PROFILES" "qwen27b rallm qwen4 orcasaq orcasaq-batch flash-next gemma"
+for p in qwen27b rallm qwen4 orcasaq orcasaq-batch flash-next gemma; do
   if llm_profile_known "$p"; then ok "profil connu : $p"; else ko "profil connu : $p"; fi
 done
 if llm_profile_known nope; then ko "un profil inconnu est refusé"; else ok "un profil inconnu est refusé"; fi
@@ -100,6 +100,28 @@ check "rallm : image, budgets et moteurs annexes de qwen27b" \
   "$LLM_P_IMAGE|$LLM_P_GPU_MEM_UTIL|$LLM_P_MAX_MODEL_LEN|$LLM_P_MAX_NUM_SEQS|$LLM_P_CONTEXT_WINDOW|$LLM_P_MTP_TOKENS|$LLM_P_NEEDS_BUILD|$LLM_P_BUILD_DIR|$LLM_P_SWAPPINESS|$LLM_P_STT_MODEL|$LLM_P_EMBED|$LLM_P_DISK_GB" \
   "$qwen_budgets"
 
+# qwen4 : le checkpoint FP8 de Qwen, sur l'image que vLLM a publiée pour lui. L'image est
+# épinglée par digest (un tag qui suit une branche bouge), elle ne dépend ni de VLLM_IMAGE
+# ni de l'image de Flash-Next, et la box la tire telle quelle : aucun build.
+llm_profile_apply qwen4 "$UNIFIED" "$FLASH"
+check "qwen4 : modèle"            "$LLM_P_MODEL"          "Qwen/Qwen4-35B-A3B-FP8"
+check "qwen4 : image à lui"       "$LLM_P_IMAGE"          "$LLM_QWEN4_IMAGE"
+if [[ "$LLM_QWEN4_IMAGE" =~ ^vllm/vllm-openai@sha256:[0-9a-f]{64}$ ]]; then
+  ok "qwen4 : image épinglée par digest"
+else
+  ko "qwen4 : image épinglée par digest (lu : $LLM_QWEN4_IMAGE)"
+fi
+check "qwen4 : image tirée, pas construite" "$LLM_P_NEEDS_BUILD|$LLM_P_BUILD_DIR" "0|"
+check "qwen4 : 262k servis"       "$LLM_P_MAX_MODEL_LEN"  "262144"
+check "qwen4 : 6 slots"           "$LLM_P_MAX_NUM_SEQS"   "6"
+check "qwen4 : contexte annoncé à l'app" "$LLM_P_CONTEXT_WINDOW" "200000"
+check "qwen4 : tête MTP à 3"      "$LLM_P_MTP_TOKENS"     "3"
+check "qwen4 : swappiness hôte"   "$LLM_P_SWAPPINESS"     ""
+check "qwen4 : transcription Qwen3-ASR" "$LLM_P_STT_MODEL" "$STT_MODEL"
+check "qwen4 : embed servi"       "$LLM_P_EMBED"          "1"
+llm_profile_apply qwen4 some/other:image another/flash:tag
+check "qwen4 : image indépendante de VLLM_IMAGE" "$LLM_P_IMAGE" "$LLM_QWEN4_IMAGE"
+
 check "profils compose : embed + stt" "$(llm_compose_profiles 1 "$STT_MODEL")" "embed,stt"
 check "profils compose : embed seul (flash-next)" "$(llm_compose_profiles 1 "")" "embed"
 check "profils compose : aucun (orcasaq-batch)" "$(llm_compose_profiles 0 "")" ""
@@ -139,7 +161,7 @@ absent "plus aucune image par profil dans la table" "$(grep 'LLM_P_IMAGE=' "$REP
 # arrondie) : switch-model.sh y ajoute 10 Go et refuse un premier téléchargement
 # qui ne tiendrait pas — 133 Go de Flash-Next sur un disque déjà plein meurent à
 # mi-chemin et laissent un hub/models--… que checkpoint_on_disk prend pour présent.
-for pair in qwen27b:25 rallm:25 orcasaq:15 orcasaq-batch:15 flash-next:140 gemma:20; do
+for pair in qwen27b:25 rallm:25 qwen4:65 orcasaq:15 orcasaq-batch:15 flash-next:140 gemma:20; do
   llm_profile_apply "${pair%%:*}" "$UNIFIED" "$FLASH"
   check "${pair%%:*} : ${pair##*:} Go sur disque" "$LLM_P_DISK_GB" "${pair##*:}"
 done
@@ -198,7 +220,7 @@ absent   "orcasaq : gestionnaire KV hybride conservé" "$o" "disable-hybrid-kv-c
 
 # cached_tokens dans l'usage : un drapeau du serveur OpenAI, pas d'une recette. Il n'était posé
 # que sur qwen27b ; une box en orcasaq-batch répondait donc sans ce chiffre (16/11/2026). Il vit
-# dans le bloc commun : les six profils l'ont, une seule fois chacun.
+# dans le bloc commun : les sept profils l'ont, une seule fois chacun.
 # Flash-Next sert un chemin de snapshot : un checkpoint factice, complet, sans config.json
 # (hf-offline.sh ne sonde alors pas le Hub, le test reste sans réseau).
 FN="$(mktemp -d)"; fsnap="$FN/hub/models--the-model/snapshots/rev0"
@@ -207,7 +229,41 @@ printf '{"weight_map":{"w":"w.safetensors"}}' > "$fsnap/model.safetensors.index.
 : > "$fsnap/tokenizer.json"; : > "$fsnap/w.safetensors"
 f="$(HF_HOME="$FN" serve flash-next)"
 contains "flash-next : sert le snapshot du disque" "$f" "serve $fsnap --host 0.0.0.0"
-for pair in "qwen27b:$q" "rallm:$r" "orcasaq:$o" "orcasaq-batch:$b" "flash-next:$f" "gemma:$g"; do
+# Qwen4 sert UNE révision du checkpoint, par son chemin : le checkpoint apporte du Python que
+# vLLM exécute (--trust-remote-code), la box ne doit lancer que les fichiers qui ont été lus.
+# Snapshot factice et complet à la révision épinglée : aucun téléchargement, aucun appel au Hub.
+Q4REV="$(sed -n 's/^ *QWEN4_REVISION="\([0-9a-f]*\)"$/\1/p' "$REPO_ROOT/llm/serve-llm.sh")"
+if [[ "$Q4REV" =~ ^[0-9a-f]{40}$ ]]; then ok "qwen4 : révision épinglée par son commit entier"; else ko "qwen4 : révision épinglée par son commit entier (lu : $Q4REV)"; fi
+Q4="$(mktemp -d)"; q4snap="$Q4/hub/models--the-model/snapshots/$Q4REV"; mkdir -p "$q4snap"
+printf '{"weight_map":{"w":"w.safetensors"}}' > "$q4snap/model.safetensors.index.json"
+: > "$q4snap/config.json"; : > "$q4snap/w.safetensors"
+printf '#!/bin/sh\necho "hf $*"\n' > "$STUB/hf"; chmod +x "$STUB/hf"
+q4="$(HF_HOME="$Q4" serve qwen4)"
+contains "qwen4 : sert le snapshot épinglé du disque"  "$q4" "serve $q4snap --host 0.0.0.0"
+contains "qwen4 : garde l'id que l'app connaît"        "$q4" "--served-model-name the-model"
+absent   "qwen4 : checkpoint complet, aucun téléchargement" "$q4" "hf download"
+absent   "qwen4 : ne sonde pas le Hub (chemin local)"  "$q4" "Hugging Face Hub"
+contains "qwen4 : code du checkpoint accepté"          "$q4" "--trust-remote-code"
+contains "qwen4 : experts requantifiés en MXFP4 au chargement" "$q4" -- '--quantization-config {"moe": "mxfp4"}'
+absent   "qwen4 : pas de --quantization (FP8 lu du checkpoint)" "$q4" "--quantization "
+contains "qwen4 : KV de 14 Gio, en octets"             "$q4" "--kv-cache-memory-bytes 15032385536"
+contains "qwen4 : KV en fp8"                           "$q4" "--kv-cache-dtype fp8"
+contains "qwen4 : cache de l'indexeur en fp8"          "$q4" "--attention-config.indexer_kv_dtype fp8"
+contains "qwen4 : parseur de raisonnement qwen4"       "$q4" "--reasoning-parser qwen4"
+contains "qwen4 : parseur d'outils qwen4"              "$q4" "--tool-call-parser qwen4"
+contains "qwen4 : raisonnement coupé par défaut"       "$q4" '--default-chat-template-kwargs {"enable_thinking": false}'
+contains "qwen4 : tête MTP à 3, sélection de l'indexeur partagée" "$q4" -- '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+absent   "qwen4 : pas les réglages non mesurés des autres recettes" "$q4" "--max-num-batched-tokens"
+absent   "qwen4 : pas le gabarit Gemma"                "$q4" "tool_chat_template_gemma4"
+# Un shard manquant (téléchargement coupé) : le lanceur relance le téléchargement à la révision
+# épinglée, et refuse de servir si le checkpoint reste incomplet.
+rm "$q4snap/w.safetensors"
+q4i="$(HF_HOME="$Q4" serve qwen4)"; q4rc=$?
+contains "qwen4 : checkpoint incomplet, téléchargement à la révision épinglée" "$q4i" "hf download the-model --revision $Q4REV"
+absent   "qwen4 : checkpoint resté incomplet, rien n'est servi" "$q4i" "serve $q4snap"
+check    "qwen4 : …et le conteneur sort en erreur"     "$q4rc" "1"
+rm -rf "$Q4" "$STUB/hf"
+for pair in "qwen27b:$q" "rallm:$r" "qwen4:$q4" "orcasaq:$o" "orcasaq-batch:$b" "flash-next:$f" "gemma:$g"; do
   n="$(grep -o -- '--enable-prompt-tokens-details' <<<"${pair#*:}" | wc -l)"
   check "${pair%%:*} : cached_tokens dans l'usage (drapeau commun, une fois)" "$n" "1"
 done
@@ -509,6 +565,27 @@ contains "dry-run rallm : 35 Go libres exigés (25 + 10)" "$r_" "needs 35 GB fre
 absent   "dry-run rallm : aucun build de l'image Flash-Next" "$r_" "image build: $FLASH"
 contains "dry-run : les agents en RaLLM suivent la bascule suivante" "$d" "'Devanaai/RaLLM-v2.4-NVFP4'"
 
+# qwen4 : son image vient d'un registre, épinglée par digest. La bascule la tire (le modèle
+# en place continue de servir pendant ce temps) et ne construit rien, ni elle ni Flash-Next ;
+# la transcription et l'embed restent sur l'image moteur.
+q4_="$(sw qwen4 --dry-run)"
+contains "dry-run qwen4 : modèle dans .env"          "$q4_" "LLM_MODEL=Qwen/Qwen4-35B-A3B-FP8"
+contains "dry-run qwen4 : profil dans .env"          "$q4_" "LLM_PROFILE=qwen4"
+contains "dry-run qwen4 : son image dans .env"       "$q4_" "VLLM_LLM_IMAGE=$LLM_QWEN4_IMAGE"
+contains "dry-run qwen4 : image tirée, annoncée"     "$q4_" "engine image: $LLM_QWEN4_IMAGE (the profile's own, pulled unless already there)"
+absent   "dry-run qwen4 : aucun build de l'image Flash-Next" "$q4_" "image build: $FLASH"
+# Sur cette fausse box l'image unifiée reste à construire : le dry-run le dit pour la transcription.
+contains "dry-run qwen4 : l'image unifiée n'est construite que pour la transcription" "$q4_" "image build: $UNIFIED (from $BASE + llm/unified/, unless already built — the transcription engine runs it)"
+contains "dry-run qwen4 : la transcription garde l'image moteur" "$q4_" "transcription engine: $UNIFIED (the engine image)"
+contains "dry-run qwen4 : 6 slots"                   "$q4_" "LLM_MAX_NUM_SEQS=6"
+contains "dry-run qwen4 : tête MTP à 3"              "$q4_" "LLM_MTP_TOKENS=3"
+contains "dry-run qwen4 : transcription activée"     "$q4_" "STT_MODEL=$STT_MODEL"
+contains "dry-run qwen4 : conteneur embed conservé"  "$q4_" "suite366-vllm-embed kept"
+contains "dry-run qwen4 : contexte annoncé à l'app"  "$q4_" "VLLM_MAX_CONTEXT_WINDOW -> 200000"
+contains "dry-run qwen4 : swappiness hôte"           "$q4_" "swappiness host default"
+contains "dry-run qwen4 : 75 Go libres exigés (65 + 10)" "$q4_" "needs 75 GB free (65 + 10 margin)"
+contains "dry-run : les agents en Qwen4 suivent la bascule suivante" "$d" "'Qwen/Qwen4-35B-A3B-FP8'"
+
 # Flash-Next et OrcaSAQ demandent un build, chacun depuis son contexte ; seul
 # Flash-Next touche à la swappiness.
 f="$(sw flash-next --dry-run)"
@@ -624,7 +701,7 @@ if [[ -f "$STATE" ]]; then ok "state.json est écrit"; else ko "state.json est �
 if python3 -m json.tool "$STATE" >/dev/null 2>&1; then ok "state.json est du JSON valide"; else ko "state.json est du JSON valide"; fi
 probe() { python3 -c "import json,sys; d=json.load(open('$STATE')); print($1)" 2>/dev/null; }
 check "state : profil actif"           "$(probe 'd["active"]')" "qwen27b"
-check "state : les six profils"        "$(probe 'len(d["profiles"])')" "6"
+check "state : les sept profils"       "$(probe 'len(d["profiles"])')" "7"
 # La carte de RaLLM dans l'app : son modèle, la fenêtre de qwen27b, et un checkpoint
 # qui n'est PAS sur ce disque (seul celui de qwen27b y est) — 22 Go à télécharger.
 check "state : rallm publie son modèle" "$(probe '[p for p in d["profiles"] if p["key"]=="rallm"][0]["model"]')" "Devanaai/RaLLM-v2.4-NVFP4"

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # =============================================================================
-# llm/profiles.sh — the six profiles the appliance can serve (five generative
+# llm/profiles.sh — the seven profiles the appliance can serve (six generative
 # models, one of them twice), and the two side engines — embeddings and
 # transcription — that ride along with the profiles that leave room for them.
 #
@@ -15,15 +15,16 @@
 # the test Spark and the reasoning lives next to it. The vLLM FLAGS live in llm/serve-llm.sh, which runs inside
 # the container; this file is the host-side table.
 #
-# Images: every profile but Flash-Next, the transcription engine and the embed
-# run ONE image, the unified one (llm/unified/Dockerfile), published by CI and
-# pulled by the box, or built on the box from the same Dockerfile when the box
-# only has a plain upstream image. Flash-Next alone keeps an image of its own
-# (llm/flash-next/, a patch set pinned to vLLM v0.29.0).
+# Images: every profile but Flash-Next and Qwen4, the transcription engine and
+# the embed run ONE image, the unified one (llm/unified/Dockerfile), published
+# by CI and pulled by the box, or built on the box from the same Dockerfile
+# when the box only has a plain upstream image. Flash-Next keeps an image of
+# its own (llm/flash-next/, a patch set pinned to vLLM v0.29.0), and Qwen4 runs
+# the upstream image vLLM published for it, pinned by digest (LLM_QWEN4_IMAGE).
 # =============================================================================
 
 # Order matters: it is the order the operator sees in `switch-model.sh --list`.
-LLM_PROFILES="qwen27b rallm orcasaq orcasaq-batch flash-next gemma"
+LLM_PROFILES="qwen27b rallm qwen4 orcasaq orcasaq-batch flash-next gemma"
 
 llm_profile_known() { # llm_profile_known KEY
   case " $LLM_PROFILES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
@@ -111,6 +112,20 @@ llm_flash_next_image() { # llm_flash_next_image [PATCHES_COMMIT] -> the tag of t
   printf 'suite366/vllm-flash-next:%s-%s' "${LLM_FLASH_NEXT_BASE_IMAGE##*:}" "${1:-$LLM_FLASH_NEXT_PATCHES_COMMIT}"
 }
 
+# --- Qwen4's own image -----------------------------------------------------------
+# The architecture (`qwen4_moe`: sparse attention with an indexer, an n-gram
+# embedding table kept in host memory, its own tool and reasoning parsers) is
+# in no vLLM release yet: the model came out on 2026-12-04 with an image of its
+# own, `vllm/vllm-openai:qwen4`, a development build (0.1.dev26393+gf247de72b)
+# that the unified image's base (v0.30.0) does not know. Pinned by DIGEST — the
+# multi-arch index the tag named that day — because a tag that follows a branch
+# moves: the box runs the build that was measured, and a later one only after
+# it has been measured too. Pulled, never built: nothing of ours is laid over
+# it (38 GB once unpacked). The transcription engine and the embed stay on the
+# unified image next to it. Goes away the day a tagged vLLM release serves the
+# model and the unified image moves to that base.
+LLM_QWEN4_IMAGE="vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286"
+
 # llm_profile_apply KEY ENGINE_IMAGE FLASH_NEXT_TAG
 #
 # Sets, for the caller, a LLM_P_* variable per knob: MODEL, IMAGE,
@@ -132,7 +147,8 @@ llm_flash_next_image() { # llm_flash_next_image [PATCHES_COMMIT] -> the tag of t
 #
 # ENGINE_IMAGE is the unified image this box runs (the channel's, or the one
 # it built — the caller resolves that, this table does not touch docker);
-# FLASH_NEXT_TAG is the tag of Flash-Next's own image.
+# FLASH_NEXT_TAG is the tag of Flash-Next's own image. A profile whose
+# LLM_P_IMAGE is neither (qwen4) names a registry image the box pulls as is.
 llm_profile_apply() {
   local key="$1" engine_image="$2" flash_next_tag="${3:-}"
   case "$key" in
@@ -212,6 +228,57 @@ llm_profile_apply() {
       LLM_P_EMBED="1"
       # 21.9 GB on disk.
       LLM_P_DISK_GB="25"
+      ;;
+    qwen4)
+      # Qwen4-35B-A3B, Qwen's own FP8 checkpoint: a 35B mixture of experts with
+      # 3B active per token, vision included, Apache-2.0, published 2026-12-04.
+      # The routed experts are requantised to MXFP4 when the engine loads them
+      # (llm/serve-llm.sh): as shipped, the FP8 weights take 37.4 GiB and the
+      # box is ~2 GiB short of a 1M-token KV cache next to the two side
+      # engines; in MXFP4 they take 24.0 GiB and it fits. Qwen's checkpoint
+      # rather than a third party's NVFP4 build: one publisher to trust for the
+      # weights AND for the Python the checkpoint brings (it needs
+      # --trust-remote-code; serve-llm.sh pins the revision that was read).
+      #
+      # Measured 2026-12-04 on a Spark, embed and transcription up, on the 16
+      # agent scenarios of the Suite 366 bench (deferred tools, 3 passes each).
+      # What decides is the reasoning. Without it the model answers before it
+      # has called its tools: 0.86 against 0.96 for qwen27b. With
+      # `reasoning_effort: low` on the agent turn: 0.97-1.00 (95 scenarios out
+      # of 96 over two series of three passes), level with qwen27b reasoning
+      # (1.00), and the scenario takes 12-13 s at the median against 44 s for
+      # qwen27b at `low` and 34 s for qwen27b without reasoning. The app (>= 1.37.2) therefore sends an effort on
+      # this model's agent turns; the server default stays "no reasoning",
+      # as for the other profiles, for everything short the app asks next to
+      # an answer (titles, search rewriting, extraction).
+      # Decode, same day, this recipe: 38-41 t/s on French prose, 56-59 on
+      # code, 145 t/s over six streams; a 19k-token prompt read in 4.2 s.
+      LLM_P_MODEL="Qwen/Qwen4-35B-A3B-FP8"
+      LLM_P_IMAGE="$LLM_QWEN4_IMAGE"
+      # The KV cache is sized in BYTES by the recipe (14 GiB of fp8 = 1,066,531
+      # tokens = 4.07x a full 262k request), so this share only has to clear
+      # vLLM's start-up check (free memory >= share x total), as for the
+      # transcription engine. Measured with both side engines up: 110/121 GiB
+      # used, 10.8-11.4 GiB available under load, no swap — less headroom than
+      # qwen27b (34 GiB free), which is the price of 24 GiB of weights and of
+      # the n-gram table in host memory.
+      LLM_P_GPU_MEM_UTIL="0.45"
+      # Served at 262k like the 27B, for the same six seats: the model reads
+      # up to 1M tokens, but one such request would be the whole KV cache.
+      LLM_P_MAX_MODEL_LEN="262144"
+      LLM_P_MAX_NUM_SEQS="6"
+      LLM_P_CONTEXT_WINDOW="200000"
+      # The checkpoint's MTP head, 3 tokens as in Qwen's recipe.
+      LLM_P_MTP_TOKENS="3"
+      LLM_P_NEEDS_BUILD="0"
+      LLM_P_BUILD_DIR=""
+      LLM_P_SWAPPINESS=""
+      LLM_P_STT_MODEL="$LLM_STT_MODEL_DEFAULT"
+      LLM_P_EMBED="1"
+      # 57 GB on disk (33 shards). The first start downloads them; the Hub
+      # served this repository at 5-8 MiB/s the day it came out, i.e. well
+      # past the hour a switch waits — the download resumes on the next try.
+      LLM_P_DISK_GB="65"
       ;;
     orcasaq)
       # OrcaSAQ-2-27B: Qwen3.8-27B again, quantised by orcarouter with a
@@ -368,6 +435,7 @@ llm_profile_summary() { # llm_profile_summary KEY
   case "$1" in
     qwen27b)    printf 'dense 27B, NVFP4 — 262k context, ~20 t/s, real headroom' ;;
     rallm)      printf 'dense 27B, NVFP4 — qwen27b fine-tuned by Devana for the Suite 366 assistant (tool use), same context, speed and memory' ;;
+    qwen4)      printf 'MoE 35B-A3B, FP8 with MXFP4 experts — 262k context, ~40 t/s, agents reason lightly and still answer ~3x faster than qwen27b, 11 GiB of headroom, own image (vLLM development build)' ;;
     orcasaq)    printf 'dense 27B, 3.2-bit EXL3 — 262k context, ~38 t/s, 12 GB of weights' ;;
     orcasaq-batch) printf 'the same 27B EXL3 ALONE on the box — 8 parallel requests of 262k (1.9M tokens of KV), no embeddings, no transcription' ;;
     flash-next) printf 'MoE 176B-A6B — 131k context, ~30 t/s, n-gram table on the NVMe, no memory headroom, own image (vLLM 0.29)' ;;

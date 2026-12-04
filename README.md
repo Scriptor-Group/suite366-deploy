@@ -381,26 +381,26 @@ plumbing, not the AI path.
 
 ## Choosing a model
 
-The appliance serves ONE generative model at a time, out of six profiles (five
+The appliance serves ONE generative model at a time, out of seven profiles (six
 models, one of them in two configurations) that were each measured end to end
 on a Spark. `LLM_PROFILE` picks it at install time, `switch-model.sh`
 changes it afterwards without a reinstall.
 
-| | `qwen27b` *(default)* | `rallm` | `orcasaq` | `orcasaq-batch` | `flash-next` | `gemma` |
-|---|---|---|---|---|---|---|
-| Model | Qwen3.8-27B-NVFP4 | RaLLM-v2.4-NVFP4 | OrcaSAQ-2-27B | OrcaSAQ-2-27B, alone on the box | Qwen3.8-Flash-Next-NVFP4 | Gemma-4-26B-A4B-NVFP4 |
-| Shape | dense 27B hybrid | the same 27B, fine-tuned for the Suite 366 assistant | the same 27B, 3.2-bit trellis | the same | MoE 176B, 6B active | MoE 26B, 4B active |
-| On disk | 21.9 GB | 21.9 GB | 12.3 GB | 12.3 GB | 123.5 GB | 18 GB |
-| Resident | 20.8 GiB | as `qwen27b` (the same tensors) | 11.5 GiB | 11.5 GiB + 67 GiB of KV | 77.1 GiB | 18.0 GiB |
-| Context served | 262,144 | 262,144 | 262,144 | 262,144, 8 requests at once | 131,072 | 262,144 |
-| Decode, French prose | 19-20 t/s | as `qwen27b` (23.7 t/s against 23.5, same box, same day) | 38.1 t/s | 31 t/s alone, ~75 t/s over 8 streams | 26.7 t/s | 28-30 t/s |
-| Decode, code | ~30 t/s | as `qwen27b` (30.5 t/s against 32.6) | 45.0 t/s | 42 t/s | 34.9 t/s | not measured |
-| Prefill | 69k in 49 s (1,400 tok/s) | as `qwen27b` (30k in 15.5 s against 14.7) | 23k in 22.5 s (1,014 tok/s) | 35k in 34 s; 242k in 410 s | 69k in 33 s | 62k in 65 s |
-| Swap in use, idle | 0 | 0 | 0 | 0 | 7-10 GiB | 3 GiB (with transcription) |
-| vLLM | the unified image (v0.30.0 + `llm/unified/`) | the unified image | the unified image | the unified image | v0.29.0 + `llm/flash-next/`, built on the box | the unified image |
-| Vision | yes | yes (the base model's tower, outside the fine-tune's evaluation) | no (text-only checkpoint) | no | yes | yes |
-| Embeddings | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | **none** (its memory is the KV cache) | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B |
-| Transcription | Qwen3-ASR-1.7B (+10 GiB resident) | Qwen3-ASR-1.7B | Qwen3-ASR-1.7B | **none** | none (no room) | Qwen3-ASR-1.7B (share lowered to 0.45) |
+| | `qwen27b` *(default)* | `rallm` | `qwen4` | `orcasaq` | `orcasaq-batch` | `flash-next` | `gemma` |
+|---|---|---|---|---|---|---|---|
+| Model | Qwen3.8-27B-NVFP4 | RaLLM-v2.4-NVFP4 | Qwen4-35B-A3B-FP8 | OrcaSAQ-2-27B | OrcaSAQ-2-27B, alone on the box | Qwen3.8-Flash-Next-NVFP4 | Gemma-4-26B-A4B-NVFP4 |
+| Shape | dense 27B hybrid | the same 27B, fine-tuned for the Suite 366 assistant | MoE 35B, 3B active | the same 27B, 3.2-bit trellis | the same | MoE 176B, 6B active | MoE 26B, 4B active |
+| On disk | 21.9 GB | 21.9 GB | 57 GB | 12.3 GB | 12.3 GB | 123.5 GB | 18 GB |
+| Resident | 20.8 GiB | as `qwen27b` (the same tensors) | 24.0 GiB (experts requantised to MXFP4 at load) + 14 GiB of KV | 11.5 GiB | 11.5 GiB + 67 GiB of KV | 77.1 GiB | 18.0 GiB |
+| Context served | 262,144 | 262,144 | 262,144 | 262,144 | 262,144, 8 requests at once | 131,072 | 262,144 |
+| Decode, French prose | 19-20 t/s | as `qwen27b` (23.7 t/s against 23.5, same box, same day) | 38-41 t/s | 38.1 t/s | 31 t/s alone, ~75 t/s over 8 streams | 26.7 t/s | 28-30 t/s |
+| Decode, code | ~30 t/s | as `qwen27b` (30.5 t/s against 32.6) | 56-59 t/s | 45.0 t/s | 42 t/s | 34.9 t/s | not measured |
+| Prefill | 69k in 49 s (1,400 tok/s) | as `qwen27b` (30k in 15.5 s against 14.7) | 19k in 4.2 s (4,600 tok/s) | 23k in 22.5 s (1,014 tok/s) | 35k in 34 s; 242k in 410 s | 69k in 33 s | 62k in 65 s |
+| Swap in use, idle | 0 | 0 | not measured (the test box was not restarted first) | 0 | 0 | 7-10 GiB | 3 GiB (with transcription) |
+| vLLM | the unified image (v0.30.0 + `llm/unified/`) | the unified image | vLLM's Qwen4 image (a development build), pinned by digest, pulled | the unified image | the unified image | v0.29.0 + `llm/flash-next/`, built on the box | the unified image |
+| Vision | yes | yes (the base model's tower, outside the fine-tune's evaluation) | yes | no (text-only checkpoint) | no | yes | yes |
+| Embeddings | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | **none** (its memory is the KV cache) | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B |
+| Transcription | Qwen3-ASR-1.7B (+10 GiB resident) | Qwen3-ASR-1.7B | Qwen3-ASR-1.7B | Qwen3-ASR-1.7B | **none** | none (no room) | Qwen3-ASR-1.7B (share lowered to 0.45) |
 
 **`qwen27b` is the default** because it leaves the box real headroom: 20.8 GiB
 of weights, a KV cache of ~800k fp8 tokens (3x a full 262k request) and zero
@@ -450,6 +450,43 @@ request (`reasoning_effort` in the request) takes the same three values as
 `qwen27b`, but `low` is not safe on it: on four arithmetic questions asked six
 times each it got 15 answers right out of 24 where `qwen27b` got 23, while
 `medium`, `xhigh` and no reasoning at all gave 23 out of 24 against 24.
+
+**`qwen4` is the newest model, and the fastest at agent work.** Qwen4-35B-A3B
+came out on 2026-12-04: a mixture of experts, 35B parameters with 3B active per
+token, vision included, Apache-2.0. The profile serves Qwen's own FP8
+checkpoint and requantises its routed experts to MXFP4 when they load. As
+shipped they take 37.4 GiB and the box is ~2 GiB short of a 1M-token KV cache
+next to the embed and the transcription engine; in MXFP4 they take 24.0 GiB and
+it fits: 14 GiB of fp8 KV, 1,066,531 tokens, 4.07 full 262k requests for the six
+seats, the box at 110/121 GiB with 10.8-11.4 GiB available under load. Two
+things set it apart from the other profiles. The checkpoint brings Python that
+vLLM runs (`--trust-remote-code`: its tokenizer and its processor), so the
+profile pins ONE revision of it and serves that snapshot from the disk by its
+path — the box runs the files that were read, and asks the Hub nothing once
+they are there. And no vLLM release knows the architecture yet, so the profile
+runs the image vLLM published with the model, a development build, named by its
+digest (see "The images" below).
+Measured on a Spark that day with the Suite 366 bench, which replays the app's
+own requests: 16 agent scenarios with tools loaded on demand, three passes of
+each. What decides is the reasoning. Without it the model answers before it has
+called its tools: 0.86 against 0.96 for `qwen27b`. With `reasoning_effort: low`
+it scores 0.97-1.00 (95 scenarios out of 96 over two series of three passes),
+level with `qwen27b` when that one reasons too, and a scenario takes 12-13 s at
+the median against 34 s for `qwen27b` without reasoning and 39-44 s with. So
+the app (1.37.2 and later) asks this model for light reasoning on agent turns
+by default, an agent's own setting winning over it, while the server keeps
+thinking off for everything short the app asks next to an answer. Its template
+takes `low`, `high` and `xhigh`; `medium` is refused, the app sends `high`
+instead. Decode: 38-41 t/s on French prose and 56-59 on code, 145 t/s over six
+streams; a 19k-token prompt is read in 4.2 s (4,600 tok/s). The recipe is
+serving 201 s after the container starts with the compile caches warm, 115 s
+of it reading and requantising the weights.
+It is not the default, for four reasons that are all about age: a model one day
+old, a development build of vLLM outside the unified image, 11 GiB of headroom
+where `qwen27b` leaves 34, and one afternoon of one bench. The first start
+downloads 57 GB; the Hub served that repository at 5-8 MiB/s the day it came
+out, and a switch waits an hour for the engine before it rolls back — the
+download resumes where it stopped on the next try.
 
 **`orcasaq` is the same Qwen3.8-27B at 3.2 bits per weight.** `orcarouter`
 quantised it with a sensitivity-searched mixed-precision trellis code (the EXL3 /
@@ -521,7 +558,7 @@ parameters against 27B.
 ### Switching
 
 ```bash
-sudo /opt/suite366/switch-model.sh list            # the six, and which is active
+sudo /opt/suite366/switch-model.sh list            # the seven, and which is active
 sudo /opt/suite366/switch-model.sh status          # what this box runs right now
 sudo /opt/suite366/switch-model.sh qwen27b --dry-run
 sudo /opt/suite366/switch-model.sh qwen27b
@@ -631,7 +668,7 @@ appliance used to run is vLLM 0.19, which only knew the Marlin weight-only path:
 it dequantised FP4 to FP16 and never touched the FP4 tensor cores. That is the
 single biggest reason the profiles run a release rather than a nightly.
 
-**The images.** Four of the five profiles, the transcription engine and the
+**The images.** Five of the seven profiles, the transcription engine and the
 embed run ONE image, the **unified image** (`llm/unified/Dockerfile`): the
 official `vllm/vllm-openai:v0.30.0` plus exllamav3 and the EXL3 plugin, the
 audio extras and Gemma's chat template. CI publishes it on every change to
@@ -646,7 +683,12 @@ the previous four images on 2026-10-05/06: identical answers (OrcaSAQ greedy
 same decode, prefill 20-35 % faster. Flash-Next is the exception: its patch set
 is written against v0.29.0 and on the v0.30.0 base its resident footprint no
 longer leaves room for the embed beside it, so it keeps its own image, built on
-the box over v0.29.0 (`llm/flash-next/`), unchanged.
+the box over v0.29.0 (`llm/flash-next/`), unchanged. Qwen4 is the other one: its
+architecture is in no vLLM release yet, so the profile runs the image vLLM
+published with the model (`vllm/vllm-openai:qwen4`, a development build), named
+by its digest in `llm/profiles.sh` and pulled as is — 38 GB unpacked, nothing
+built, and the current model keeps serving while it downloads. The embed and
+the transcription engine stay on the unified image next to it.
 Superseded images are not removed on their own: a switch and a `converge`
 prune the **dangling** ones (`docker image prune -f`), and an image a tag still
 names — the previous unified revision, an older nginx — stays until someone
@@ -797,7 +839,7 @@ tools/test-update-diffs.sh            self-test: an update is a roll FORWARD; a 
 tools/test-dual-names.sh              self-test: values.yaml renders one name set, or two, and never a mix
 tools/test-local-certs.sh             self-test: the LAN certs name a real issuer, and a re-run never replaces a working certificate
 tools/test-vllm-db.sh                 self-test: a key change reaches the database row, a stale row fails the install, a loading model does not
-tools/test-llm-profiles.sh            self-test: the five profiles resolve to what was measured, and a switch moves all three copies of the model id
+tools/test-llm-profiles.sh            self-test: the seven profiles resolve to what was measured, and a switch moves all three copies of the model id
 update.sh                             update checker/applier (check | apply | scan-usb | install-units); run by the daily timer + app triggers
 tools/build-offline-package.sh        build a SIGNED offline update package for an air-gapped appliance
 tools/sign-channel.sh                 pin updater_sha256 + sign channel.json (run on every channel bump)
@@ -811,7 +853,7 @@ values.yaml                           Helm values (@DOMAIN@/@HOST_IP@/etc. token
 switch-model.sh                       switch the generative model on a running box (list | status | <profile> [--dry-run] | converge) — .env, chart values and the database
 host-layer.sh                         GENERATED (tools/bundle-host-layer.sh): switch-model.sh + llm/ in one file, pinned in channel.json as host_layer_sha256, laid down by install.sh and update.sh
 llm/docker-compose.yml                vllm-llm + vllm-embed + vllm-proxy (host Docker) — profile-agnostic
-llm/profiles.sh                       the five profiles and their measured budgets, the side engines (embed, transcription) each allows, and the image tags; the ONE table install.sh and switch-model.sh share
+llm/profiles.sh                       the seven profiles and their measured budgets, the side engines (embed, transcription) each allows, and the image tags; the ONE table install.sh and switch-model.sh share
 llm/unified/                          the UNIFIED vLLM image (official v0.30.0 + exllamav3/EXL3 + audio extras + Gemma template): published by CI, pulled by the boxes, built on a box only over a plain upstream image
 .github/workflows/publish-vllm-image.yml  builds llm/unified/ on a hosted arm64 runner and publishes ghcr.io/scriptor-group/suite-366-vllm:<base>-u<rev> (immutable tags)
 tools/bundle-host-layer.sh            regenerates host-layer.sh (deterministic; tools/test-host-layer.sh fails on a stale copy)

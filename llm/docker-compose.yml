@@ -66,8 +66,9 @@ x-logging: &default-logging
 services:
   vllm-llm:
     # The engine image for qwen27b/rallm/orcasaq/gemma (the unified image, see
-    # ./unified/), or Flash-Next's own (built on the box over vLLM v0.29.0 from
-    # ./flash-next/). lib/vllm.sh and switch-model.sh write which.
+    # ./unified/), Flash-Next's own (built on the box over vLLM v0.29.0 from
+    # ./flash-next/), or Qwen4's (vLLM's image for that model, pulled by its
+    # digest). lib/vllm.sh and switch-model.sh write which.
     image: ${VLLM_LLM_IMAGE}
     container_name: suite366-vllm-llm
     restart: unless-stopped
@@ -114,9 +115,9 @@ services:
     ports:
       - "${BIND_IP}:${LLM_PORT}:8000"
     # The entrypoint dispatches on LLM_PROFILE and execs `vllm serve` with that
-    # model's measured flag set. For Flash-Next it also downloads the checkpoint
-    # if needed and resolves its snapshot directory (the mmap patch refuses an
-    # HF id). Read it before changing anything here.
+    # model's measured flag set. For Flash-Next and Qwen4 it also downloads the
+    # checkpoint if needed and serves its snapshot directory (Flash-Next's mmap
+    # patch refuses an HF id; Qwen4 is pinned to one revision). Read it before changing anything here.
     entrypoint: ["/bin/bash", "/app/serve-llm.sh"]
     healthcheck:
       # The vllm/vllm-openai image does not ship wget; curl is present.

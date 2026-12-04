@@ -30,8 +30,8 @@ fetch_host_layer() {
 }
 
 # --- The engine image: the unified one, pulled or built ---------------------
-# Every profile but Flash-Next, the transcription engine and the embed run ONE
-# image, llm/unified/Dockerfile: the official vLLM image plus exllamav3 and the
+# Every profile but Flash-Next and Qwen4, the transcription engine and the embed
+# run ONE image, llm/unified/Dockerfile: the official vLLM image plus exllamav3 and the
 # EXL3 plugin (OrcaSAQ), the audio extras (transcription) and Gemma's chat
 # template. CI publishes it (ghcr.io/scriptor-group/suite-366-vllm) and the
 # channel names it in vllm_image, so the normal case is a pull. The label the
@@ -70,7 +70,9 @@ ensure_engine_image() { # -> sets ENGINE_IMAGE; pulls or builds what is missing
 }
 
 # --- Flash-Next's own image, built on the box -------------------------------
-# The only profile with an image of its own (llm/profiles.sh LLM_P_NEEDS_BUILD):
+# The only profile with an image to BUILD (llm/profiles.sh LLM_P_NEEDS_BUILD;
+# Qwen4's own is a registry image named by its digest, which `docker compose
+# up` pulls like any other):
 # it fits on one Spark only with its 47.7 GiB n-gram table served from the NVMe
 # by mmap, a vLLM patch set (llm/flash-next/) laid over the v0.29.0 image it was
 # written for. No registry holds it: built here, once per tag, and the tag

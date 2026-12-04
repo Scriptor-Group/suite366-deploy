@@ -2,9 +2,9 @@
 # =============================================================================
 # Suite 366 — switch the appliance's generative model.
 #
-# The appliance can serve six profiles (llm/profiles.sh). Switching is not
+# The appliance can serve seven profiles (llm/profiles.sh). Switching is not
 # just a model id: each needs its share of the unified memory pool and its own
-# vLLM flags (five run the unified image, Flash-Next its own), and the id
+# vLLM flags (five run the unified image, Flash-Next and Qwen4 their own), and the id
 # itself lives in THREE places that must agree or the app breaks in a way
 # nothing reports:
 #
@@ -317,12 +317,17 @@ ensure_engine_image() {
   ENGINE_IMAGE_READY=1
 }
 
-# Build what the profile needs and the box lacks. Shared by a switch and by
-# converge; both die on a failed build because nothing below could start.
-# Flash-Next is the one profile with an image of its own (LLM_P_NEEDS_BUILD,
+# Build or pull what the profile needs and the box lacks. Shared by a switch
+# and by converge; both die on a failure because nothing below could start.
+# Flash-Next has an image of its own to BUILD (LLM_P_NEEDS_BUILD,
 # LLM_P_BUILD_DIR = llm/flash-next/, a vendored Dockerfile that pins its own
-# FROM — the build argument is passed for form); every other profile, and the
-# transcription engine, runs the engine image.
+# FROM — the build argument is passed for form); Qwen4 one to PULL (a registry
+# image pinned by digest, LLM_P_IMAGE is neither the engine image nor a build);
+# every other profile, and the transcription engine, runs the engine image.
+profile_image_to_pull() { # -> the profile names a registry image of its own, and the box does not have it
+  [[ "$LLM_P_NEEDS_BUILD" != "1" && "$LLM_P_IMAGE" != "$ENGINE_IMAGE" ]] \
+    && ! docker image inspect "$LLM_P_IMAGE" >/dev/null 2>&1
+}
 ensure_profile_images() {
   if [[ "$LLM_P_NEEDS_BUILD" == "1" ]]; then
     if docker image inspect "$LLM_P_IMAGE" >/dev/null 2>&1; then
@@ -335,6 +340,13 @@ ensure_profile_images() {
       docker pull -q "$LLM_FLASH_NEXT_BASE_IMAGE" >/dev/null || die "docker pull $LLM_FLASH_NEXT_BASE_IMAGE failed."
       docker build -q --build-arg "BASE_IMAGE=$LLM_FLASH_NEXT_BASE_IMAGE" -t "$LLM_P_IMAGE" "$ctx" >/dev/null \
         || die "docker build of $LLM_P_IMAGE failed — see $ctx/Dockerfile"
+    fi
+  elif [[ "$LLM_P_IMAGE" != "$ENGINE_IMAGE" ]]; then
+    if profile_image_to_pull; then
+      log "Pulling $LLM_P_IMAGE (the $LLM_P_MODEL engine, ~38 GB unpacked)"
+      docker pull -q "$LLM_P_IMAGE" >/dev/null || die "docker pull $LLM_P_IMAGE failed."
+    else
+      info "image $LLM_P_IMAGE already pulled."
     fi
   else
     ensure_engine_image
@@ -363,6 +375,16 @@ needs_build() { # -> an image the target profile needs has to be built here
 build_with_engines_down() { # build_with_engines_down LABEL -> 0, or 1 with the previous engines back
   local label="$1"
   if ! needs_build; then
+    # A pull takes disk and network, not memory: the current model keeps
+    # serving while it runs, and the UI is told what the wait is.
+    # A subshell for the same reason as below: a failed pull must be told to
+    # the UI before the caller dies, and nothing has moved yet.
+    if profile_image_to_pull; then
+      publish_state running "$label" "downloading the $label engine image — the current model keeps running"
+      if ( ensure_profile_images ); then return 0; fi
+      publish_state error "$label" "the $label engine image could not be downloaded; the current model is unchanged"
+      return 1
+    fi
     ensure_profile_images; return 0
   fi
   publish_state running "$label" "building the $label image — the current model is paused while it compiles (a few minutes)"
@@ -654,7 +676,7 @@ case "$TARGET" in
     # The images first, BEFORE .env moves: a build that fails must leave a box
     # whose `docker compose up -d` still names an image it has.
     build_with_engines_down "$prof" \
-      || die "could not build $LLM_P_IMAGE — see the build output above; .env is untouched and the previous engines are back."
+      || die "could not build or pull $LLM_P_IMAGE — see the output above; .env is untouched and the previous engines are back."
     # .env: the profile is authoritative for what it defines (image, MTP head,
     # transcription); budgets an operator may have tuned are only filled in
     # when missing; keys the old compose never had get their defaults.
@@ -1010,6 +1032,11 @@ if [[ "$DRY_RUN" == 1 ]]; then
   fi
   if [[ "$LLM_P_NEEDS_BUILD" == "1" ]]; then
     echo; info "image build: $LLM_P_IMAGE (from $LLM_FLASH_NEXT_BASE_IMAGE + llm/$LLM_P_BUILD_DIR/, unless already built)"
+  elif [[ "$LLM_P_IMAGE" != "$ENGINE_IMAGE" ]]; then
+    echo; info "engine image: $LLM_P_IMAGE (the profile's own, pulled unless already there)"
+    if [[ -n "$LLM_P_STT_MODEL" && "$ENGINE_IMAGE" != "$BASE_IMAGE" ]]; then
+      info "image build: $ENGINE_IMAGE (from $BASE_IMAGE + llm/unified/, unless already built — the transcription engine runs it)"
+    fi
   elif [[ "$ENGINE_IMAGE" != "$BASE_IMAGE" ]]; then
     echo; info "image build: $ENGINE_IMAGE (from $BASE_IMAGE + llm/unified/, unless already built)"
   else
@@ -1079,8 +1106,9 @@ trap on_interrupt TERM INT HUP
 # --- 1. the images this profile needs ----------------------------------------
 # A build stops the running engines first (see build_with_engines_down): the
 # only thing the previous model can do for the build is to get out of its way.
+# A pull (Qwen4's own image) leaves them running.
 build_with_engines_down "$TARGET" \
-  || die "The $TARGET image could not be built; the previous engines were brought back. See the build output above."
+  || die "The $TARGET image could not be built or pulled; the previous engines are running. See the output above."
 
 # --- the record of the switch in flight ----------------------------------------
 # From here .env moves, and the box is mid-switch until the last line of this

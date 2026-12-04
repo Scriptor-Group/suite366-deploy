@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Entrypoint of the vllm-llm container. ONE script for the six profiles,
+# Entrypoint of the vllm-llm container. ONE script for the seven profiles,
 # because the compose must not change when the operator switches model:
 # everything profile-specific lives here and in llm/profiles.sh. Five profiles
-# run the unified image (llm/unified/), Flash-Next its own.
+# run the unified image (llm/unified/), Flash-Next and Qwen4 each their own.
 #
 # Split of responsibilities:
 #   llm/profiles.sh  (host)      model id, image, memory budgets, context window
 #   this file        (container) the vLLM flags and env each model needs
 #
 # Every flag below was measured on the test Spark; the reasoning is in
-# docker-compose.yml and the README. Do not "harmonise" the four lists: they
-# are four validated recipes, not one recipe with variables.
+# docker-compose.yml and the README. Do not "harmonise" the five lists: they
+# are five validated recipes, not one recipe with variables.
 set -euo pipefail
 : "${LLM_PROFILE:?}" "${LLM_MODEL:?}" "${LLM_MAX_MODEL_LEN:?}" "${LLM_MAX_NUM_SEQS:?}" "${LLM_GPU_MEM_UTIL:?}"
 
@@ -18,14 +18,16 @@ set -euo pipefail
 # Hub does not answer, serve what the disk holds (hf-offline.sh says why, and
 # what a boot without it cost). Guarded: a container created before the compose
 # mounted that file has this script and not the other — it starts as it used to.
+# Not for qwen4: it serves a pinned snapshot by its path and asks the Hub
+# nothing once that snapshot is on disk (its recipe below).
 hf_offline_lib="$(dirname "${BASH_SOURCE[0]}")/hf-offline.sh"
-if [[ -f "$hf_offline_lib" ]]; then
+if [[ -f "$hf_offline_lib" && "$LLM_PROFILE" != qwen4 ]]; then
   # shellcheck source=llm/hf-offline.sh
   source "$hf_offline_lib"
   hf_offline_unless_hub "$LLM_MODEL"
 fi
 
-# Shared by the four: bind, budgets, and the fact that the app never sends
+# Shared by the five: bind, budgets, and the fact that the app never sends
 # video (not reserving encoder budget for it). The video limit is a no-op on a
 # text-only model (orcasaq), vLLM ignores it there.
 #
@@ -68,6 +70,82 @@ case "$LLM_PROFILE" in
       --enable-auto-tool-choice --tool-call-parser qwen3_xml \
       --default-chat-template-kwargs '{"enable_thinking": false}' \
       --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${LLM_MTP_TOKENS:-3}}"
+    ;;
+
+  # --- Qwen4-35B-A3B-FP8 — MoE 35B, 3B active, on vLLM's Qwen4 build ----------
+  qwen4)
+    # ONE revision of the checkpoint, served from the disk by its path. The
+    # checkpoint brings Python that vLLM runs (--trust-remote-code: the
+    # tokenizer and the processor): pinning the commit means the box runs the
+    # files that were read on 2026-12-04, and never whatever the repository
+    # holds the day the container restarts. A path, not the repo id: served that way vLLM asks
+    # the Hub nothing at start (HF_HUB_OFFLINE below), so a box that boots
+    # before its network serves — what hf-offline.sh does for the others.
+    # Moving to a newer revision is a change to this line, measured first.
+    QWEN4_REVISION="4d35041fcd017a5608bd83bb65388757919d029c"
+    HF_HOME="${HF_HOME:-/root/.cache/huggingface}"
+    snap="$HF_HOME/hub/models--${LLM_MODEL//\//--}/snapshots/$QWEN4_REVISION"
+
+    complete() { # every shard the index names is present (a download that was cut leaves a hole)
+      [[ -f "$snap/config.json" && -f "$snap/model.safetensors.index.json" ]] || return 1
+      python3 - "$snap" <<'PY'
+import json, os, sys
+snap = sys.argv[1]
+files = set(json.load(open(os.path.join(snap, "model.safetensors.index.json")))["weight_map"].values())
+sys.exit(0 if all(os.path.exists(os.path.join(snap, f)) for f in files) else 1)
+PY
+    }
+
+    if ! complete; then
+      echo ">> $LLM_MODEL@${QWEN4_REVISION:0:12} is not (fully) on disk — downloading (one-time, ~57 GB; resumes where a previous try stopped)"
+      HF_HUB_OFFLINE=0 hf download "$LLM_MODEL" --revision "$QWEN4_REVISION"
+      complete || { echo ">> the download ended without every shard — see above" >&2; exit 1; }
+    fi
+    echo ">> checkpoint: $snap"
+    export HF_HUB_OFFLINE=1
+
+    # The HTTP front end vLLM wrote in Rust for this build: the one the model's
+    # recipe runs and the one measured. The Python front end was measured too
+    # (2026-12-04): the agents score the same, no reason to leave the recipe.
+    export VLLM_USE_RUST_FRONTEND=1
+
+    # `--model` is the snapshot PATH, so `common` is expanded after it and
+    # --served-model-name (in common) restores the id the app knows.
+    #
+    # No --quantization: the FP8 scheme is read from the checkpoint.
+    # --quantization-config moe=mxfp4 requantises the routed experts when they
+    # load (24.0 GiB instead of 37.4, loaded in 91 s): what makes a 1M-token KV
+    # cache fit next to the embed and the transcription engine, and the faster
+    # of the two — as shipped, the FP8 experts ran ~3x slower on this GPU.
+    #
+    # --kv-cache-memory-bytes: 14 GiB of fp8 KV = 1,066,531 tokens, 4.07 full
+    # 262k requests for the six seats. Explicit, so vLLM skips the profiling
+    # that sizes the cache from whatever is free when it starts. The sparse
+    # attention's indexer keeps its own cache: fp8 as well. An NVFP4 KV cache
+    # does not start on this GPU with this build (its kernel sources are not
+    # in the image).
+    #
+    # Thinking is OFF by default, as for the other profiles: the app asks for
+    # it per request (`reasoning_effort`: low, high or xhigh — this template
+    # refuses `medium`), on agent turns. Qwen ships the model thinking by
+    # default; served that way, a short request sent without an effort
+    # (measured: a 20-token warm-up, 60-token follow-ups) comes back empty,
+    # its budget spent on the reasoning.
+    #
+    # The MTP head drafts 3 tokens and shares the indexer's selection across
+    # its iterations, as in Qwen's recipe. No --max-num-batched-tokens, no
+    # --async-scheduling, no fastsafetensors: the other recipes' values were
+    # not measured on this engine.
+    exec vllm serve "$snap" "${common[@]}" \
+      --trust-remote-code \
+      --quantization-config '{"moe": "mxfp4"}' \
+      --kv-cache-memory-bytes 15032385536 \
+      --kv-cache-dtype fp8 \
+      --attention-config.indexer_kv_dtype fp8 \
+      --reasoning-parser qwen4 \
+      --enable-auto-tool-choice --tool-call-parser qwen4 \
+      --default-chat-template-kwargs '{"enable_thinking": false}' \
+      --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${LLM_MTP_TOKENS:-3},\"index_share_for_mtp_iteration\":true}"
     ;;
 
   # --- OrcaSAQ-2-27B — Qwen3.8-27B in a 3.2-bit EXL3 trellis ------------------
