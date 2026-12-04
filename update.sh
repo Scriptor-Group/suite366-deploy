@@ -3530,6 +3530,13 @@ arm_backup_agent() { # arm_backup_agent FRESH(0|1)
     log "Backup agent installed on a box that had none — arming its timer"
     DATA_DIR="$DATA_DIR" "$BACKUP_AGENT" install-units \
       || warn "could not arm the backup timer."
+  elif [[ ! -e "$SYSTEMD_DIR/suite366-backup-rotate-key.path" ]]; then
+    # An agent that gained a trigger (rotate-key, Dec 2026) on a box armed
+    # before it: without its .path unit, the app's request would sit in the
+    # shared directory with nobody reading it.
+    log "Backup agent gained the key-rotation trigger — re-arming its units"
+    DATA_DIR="$DATA_DIR" "$BACKUP_AGENT" install-units \
+      || warn "could not arm the backup trigger units."
   fi
   # Only on a first install, and only then. A box that had no agent has no
   # destination either, so this is a cheap no-op that publishes `unconfigured`

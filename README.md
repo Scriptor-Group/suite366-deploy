@@ -956,6 +956,37 @@ A box installed before the private directory existed keeps its key and its
 destination in `/opt/suite366/backup/`; the first run of the updated agent moves
 both into `backup-private/` and removes the copies the pod could reach.
 
+### Rotating the encryption key
+
+An appliance administrator can replace the key from the app (Backups →
+Encryption key → Change the key), or root with `sudo /opt/suite366/backup.sh
+rotate-key`. It is what makes the customer the **only** holder of the key: after
+an administrator leaves, or on a rented box to end the escrow.
+
+restic cannot change a repository's master key — `restic key passwd` only
+re-wraps the same master key, and whoever kept the old password plus a copy of
+the repository's `keys/` would still read everything. So a rotation builds a
+**new repository**, at `<destination>/key-<UTC stamp>`:
+
+1. a new key is generated, the new repository created next to the old data,
+   and every snapshot copied into it — re-encrypted (`restic copy`); the count
+   is compared and `restic check` run;
+2. a full backup is taken into the new repository with the new key — the proof
+   that destination, credentials and key agree;
+3. only then the switch: `repo.pass` and `backup.env` point at the new pair, and
+   the new key is shown **once** in the app;
+4. when an administrator confirms they stored it (the app makes them paste it
+   back), the **old repository is destroyed**: every snapshot forgotten and
+   pruned, its keys replaced by a throwaway one whose password is never kept,
+   and its last objects deleted. The old key then opens nothing.
+
+Anything failing before step 3 leaves the box as it was. A power cut mid-way is
+settled at the next invocation (abandoned before the switch, completed during
+it). The time it takes is that of reading and rewriting the whole repository,
+and the destination briefly holds both copies. On a bucket with versioning (the
+fleet's), the deleted objects stay as noncurrent versions until the bucket's
+lifecycle rule expires them.
+
 ### Restore
 
 `backup.sh restore --target <empty dir>` **extracts** a snapshot and changes

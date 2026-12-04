@@ -16,6 +16,7 @@ only in two places:
 |---|---|
 | Sold to the customer | `/opt/suite366/backup-private/repo.pass` on the box, and printed on the card that shipped in the crate |
 | Rented (fleet) | The same file, plus an escrow entry in the vault — see `suite366-fleet`, `inventory/<machine-id>.yaml` → `backup.key_vault_ref` |
+| Either, after the customer **rotated** the key | The same file, and wherever the customer's administrator stored it — **nowhere else**. On a rented box this ends the escrow: the vault entry opens a repository that no longer exists. |
 
 If the box is gone and the card is gone and there is no escrow entry, the
 snapshots in S3 are ciphertext forever. Nobody at Scriptor can recover them.
@@ -156,7 +157,12 @@ Not restored on purpose, and why:
    ```
 3. Point the new box at the same repository — same `BACKUP_REPO`, same
    credentials — in `/opt/suite366/backup-private/backup.env` (one `KEY=value`
-   per line; the file is read key by key, never sourced), then:
+   per line; the file is read key by key, never sourced). If the key was ever
+   **rotated** (the app shows a "last changed" date; README → *Rotating the
+   encryption key*), the repository is not the destination itself but its
+   newest `key-<UTC stamp>/` sub-directory, e.g.
+   `s3:s3.fr-par.scw.cloud/bucket/box-01/key-20261202T101500Z` — list the
+   destination to find it. Then:
    ```bash
    sudo /opt/suite366/backup.sh test        # proves the key and the destination
    sudo /opt/suite366/backup.sh restore --in-place

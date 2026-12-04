@@ -36,7 +36,11 @@
 #     backup.env is read key by key and never sourced, a symlinked trigger /
 #     state.json / .key-reveal is never followed, an old-layout box is migrated
 #     into the root-only private directory without a second key, and
-#     uninstall.sh refuses to delete the key unattended.
+#     uninstall.sh refuses to delete the key unattended;
+#   • a key rotation changes nothing until the new repository is proven, is
+#     settled in the right direction after a power cut, cannot be stacked on an
+#     unconfirmed one, and — with a real restic — leaves the old key unable to
+#     open anything once the new one is confirmed.
 #
 # When a real `restic` is on PATH, it additionally does a genuine
 # init -> backup -> restore -> diff against a local repository.
@@ -565,10 +569,14 @@ check "the encryption key is NOT regenerated" \
   "$(sha256sum "$PRIV/repo.pass" | awk '{print $1}')" "$key_before"
 contains "the timer is re-armed at the new time" "OnCalendar=*-*-* 03:15:00" \
   "$(cat "$SYSTEMD_DIR/suite366-backup.timer")"
-for k in run test configure; do
+for k in run test configure ack-key rotate-key; do
   [[ -f "$SYSTEMD_DIR/suite366-backup-$k.path" ]] \
     && ok "the $k trigger unit is installed" || ko "the $k trigger unit is installed"
 done
+contains "the rotate-key unit watches its request" "PathExists=$BACKUP_DIR/rotate-key-requested" \
+  "$(cat "$SYSTEMD_DIR/suite366-backup-rotate-key.path" 2>/dev/null)"
+contains "…and has room for copying a whole repository" "TimeoutStartSec=24h" \
+  "$(cat "$SYSTEMD_DIR/suite366-backup-rotate-key.service" 2>/dev/null)"
 contains "the configure unit runs the right verb" "handle-trigger configure" \
   "$(cat "$SYSTEMD_DIR/suite366-backup-configure.service")"
 
@@ -955,10 +963,26 @@ command rm -f "$CDATA/backup/state.json"
 o="$(converge converge_backup "${CENV[@]}" \
       PACKAGE_PUBLIC_KEY="$WORK/good.pub" online_signed=1 online_backup_sha="$SERVED_SHA")"
 absent "a converged box is not re-armed every apply" "arming its timer" "$o"
+absent "…nor are its trigger units, when they are all there" "re-arming its units" "$o"
 if [[ -e "$CDATA/backup/state.json" ]]; then
   ko "converging an existing agent does not run a backup" "state.json was rewritten"
 else
   ok "converging an existing agent does not run a backup"
+fi
+
+# 2b. A box armed before the key-rotation trigger existed (Dec 2026): the agent
+#     is already there, so the first-install arming does not run — and without
+#     its .path unit the app's request would sit unread.
+command rm -f "$CSYSD/suite366-backup-rotate-key.path"
+o="$(converge converge_backup "${CENV[@]}" \
+      PACKAGE_PUBLIC_KEY="$WORK/good.pub" online_signed=1 online_backup_sha="$SERVED_SHA")"
+contains "an agent armed before rotate-key is re-armed" "re-arming its units" "$o"
+[[ -f "$CSYSD/suite366-backup-rotate-key.path" ]] \
+  && ok "…and the rotate-key unit really exists" || ko "…and the rotate-key unit really exists" "$o"
+if [[ -e "$CDATA/backup/state.json" ]]; then
+  ko "…without running a backup" "state.json was rewritten"
+else
+  ok "…without running a backup"
 fi
 
 # 3. The hash in the signed manifest does not match what the server returned.
@@ -1039,6 +1063,205 @@ o="$(converge converge_backup_from_package "${CENV[@]/RESTIC_BIN=$BIN\/restic/RE
 [[ -x "$RB" ]] && ok "package installs restic (an air-gapped box cannot fetch it)" \
   || ko "package installs restic (an air-gapped box cannot fetch it)" "$o"
 contains "and arms the timer" "arming its timer" "$o"
+
+echo "== key rotation =="
+# The customer replaces the repository's MASTER key (backup.sh header, KEY
+# ROTATION). What has to hold: nothing changes until the new repository is
+# proven, a box that dies half-way settles in the right direction, a rotation
+# cannot be stacked on an unconfirmed one, and — with a real restic, below —
+# the old key really stops opening anything once the new one is confirmed.
+RT="$WORK/rot"; RTD="$RT/opt/suite366"; RTB="$RTD/backup"; RTP="$RTD/backup-private"
+mkdir -p "$RTB" "$RT/systemd"
+install -m 0700 "$REPO/backup.sh" "$RTD/backup.sh"
+rb() { DATA_DIR="$RTD" BACKUP_DIR="$RTB" SYSTEMD_DIR="$RT/systemd" \
+       RESTIC_BIN="${RB_RESTIC:-$BIN/restic}" PG_DUMP_RETRY_DELAY=0 \
+       "$RTD/backup.sh" "$@" >"$WORK/rout" 2>&1 </dev/null; }
+rout() { cat "$WORK/rout"; }
+rjson() { # rjson a.b — one value of state.json
+  python3 -c '
+import json, sys
+d = json.load(open(sys.argv[2]))
+for k in sys.argv[1].split("."):
+    d = d[k]
+print(d)' "$1" "$RTB/state.json" 2>/dev/null
+}
+rot_env() { # rot_env REPO
+  mkdir -p "$RTP"; chmod 0700 "$RTP"
+  printf 'BACKUP_REPO=%s\nBACKUP_KEEP_DAILY=7\nBACKUP_KEEP_WEEKLY=4\nBACKUP_KEEP_MONTHLY=6\n' "$1" > "$RTP/backup.env"
+  chmod 0600 "$RTP/backup.env"
+}
+rot_state() { # rot_state KEY=VALUE... — what an earlier invocation left behind
+  printf '%s\n' "$@" > "$RTP/rotation.state"; chmod 0600 "$RTP/rotation.state"
+}
+rot_request() { printf '{"schema":1,"requested_by":"admin@acme.tld","at":"2026-12-02T10:00:00Z"}\n' > "$RTB/rotate-key-requested"; }
+env_repo() { sed -n 's/^BACKUP_REPO=//p' "$RTP/backup.env"; }
+
+# Nothing to rotate: refused, and the UI is told why.
+rot_request
+rb handle-trigger rotate-key
+check "a rotation on an unconfigured box is refused" "$?" "1"
+check "…the state says it failed" "$(rjson rotation.status)" "failed"
+contains "…and why, in words" "not configured" "$(rjson rotation.error)"
+check "…the request is consumed" "$([[ -e "$RTB/rotate-key-requested" ]] && echo present || echo gone)" "gone"
+rb handle-trigger rotate-key
+check "a rotate-key unit started with no request does nothing" "$?" "1"
+check "the state.json of an agent with rotation still reads last_run first" \
+  "$(sed -n 's/.*"status": *"\([^"]*\)".*/\1/p' "$RTB/state.json" | head -1)" "$(rjson last_run.status)"
+
+# Power cut DURING the switch: past the point of no return, so it is completed.
+rot_env "/srv/none/repo"
+printf 'old-key\n'  > "$RTP/repo.pass";      chmod 0600 "$RTP/repo.pass"
+printf 'new-key\n'  > "$RTP/repo.pass.next"; chmod 0600 "$RTP/repo.pass.next"
+rot_state ROT_STATUS=running ROT_STEP=switching ROT_BY=admin@acme.tld \
+  ROT_OLD_REPO=/srv/none/repo ROT_NEW_REPO=/srv/none/repo/key-20261202T100000Z
+rb test
+check "interrupted during the switch: the switch is completed" "$(rjson rotation.status)" "awaiting_ack"
+check "…repo.pass is the new key" "$(cat "$RTP/repo.pass")" "new-key"
+check "…the old key is kept until the confirmation" "$(cat "$RTP/repo.pass.previous" 2>/dev/null)" "old-key"
+check "…backup.env points at the new repository" "$(env_repo)" "/srv/none/repo/key-20261202T100000Z"
+check "…the new key waits in the app" "$(rjson key_reveal)" "new-key"
+[[ -n "$(rjson key_rotated_at)" ]] && ok "…and the key is dated as rotated" || ko "…and the key is dated as rotated"
+# The same switch replayed once more (a second cut, after the renames).
+rot_state ROT_STATUS=running ROT_STEP=switching ROT_BY=admin@acme.tld \
+  ROT_OLD_REPO=/srv/none/repo ROT_NEW_REPO=/srv/none/repo/key-20261202T100000Z
+rb test
+check "a switch replayed after it happened leaves the new key in place" "$(cat "$RTP/repo.pass")" "new-key"
+check "…and the previous one too" "$(cat "$RTP/repo.pass.previous" 2>/dev/null)" "old-key"
+
+# While the new key waits for its confirmation: no second rotation, no new
+# destination — two repositories and two keys are already in play.
+rot_request
+rb handle-trigger rotate-key
+check "a second rotation waits for the first one's confirmation" "$?" "1"
+check "…without touching its state" "$(rjson rotation.status)" "awaiting_ack"
+printf '%s\n' '{"repository":"/srv/elsewhere","requested_by":"admin@acme.tld"}' > "$RTB/configure-requested"
+rb handle-trigger configure
+check "configure is refused while a rotation waits for its confirmation" "$?" "1"
+contains "…and says why" "rotation" "$(rjson last_run.error)"
+check "…backup.env is untouched" "$(env_repo)" "/srv/none/repo/key-20261202T100000Z"
+
+# Power cut BEFORE the switch: nothing had changed, so it is abandoned.
+rot_env "/srv/none/repo"
+printf 'old-key\n'  > "$RTP/repo.pass"
+printf 'half-key\n' > "$RTP/repo.pass.next"; chmod 0600 "$RTP/repo.pass.next"
+command rm -f "$RTP/repo.pass.previous"
+rot_state ROT_STATUS=running ROT_STEP=copying ROT_BY=admin@acme.tld \
+  ROT_OLD_REPO=/srv/none/repo ROT_NEW_REPO=/srv/none/repo/key-20261202T110000Z
+rb test
+check "interrupted before the switch: abandoned" "$(rjson rotation.status)" "failed"
+contains "…says it was interrupted" "interrupted" "$(rjson rotation.error)"
+check "…repo.pass is unchanged" "$(cat "$RTP/repo.pass")" "old-key"
+check "…the half-made key is discarded" "$([[ -e "$RTP/repo.pass.next" ]] && echo present || echo gone)" "gone"
+check "…backup.env is unchanged" "$(env_repo)" "/srv/none/repo"
+
+# A rotation really copying holds the lock for hours: the nightly run steps
+# aside instead of failing, and the live rotation is not "settled" under it.
+rot_state ROT_STATUS=running ROT_STEP=copying ROT_BY=admin@acme.tld \
+  ROT_OLD_REPO=/srv/none/repo ROT_NEW_REPO=/srv/none/repo/key-20261202T120000Z
+( flock 9; sleep 3 ) 9>"$RTP/.lock" &
+holder=$!
+sleep 0.3
+rb run
+check "the nightly run during a rotation exits 0" "$?" "0"
+contains "…and says it was skipped" "skipped" "$(rout)"
+contains "…the live rotation is left alone" "ROT_STATUS=running" "$(cat "$RTP/rotation.state")"
+wait "$holder" 2>/dev/null
+
+# With a real restic: the whole sequence on a local repository.
+if PATH="$ORIG_PATH" command -v restic >/dev/null 2>&1; then
+  REAL_RESTIC="$(PATH="$ORIG_PATH" command -v restic)"
+  rr() { "$REAL_RESTIC" --no-cache "$@"; }
+  count() { python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'; }
+  command rm -rf "$RTP" "$RT/dest"; command rm -f "$RTB/state.json" "$RTB/.key-reveal"
+  RBASE="$RT/dest/repo"; mkdir -p "$RT/dest"
+  rot_env "$RBASE"
+  printf 'the-old-key\n' > "$RTP/repo.pass"; chmod 0600 "$RTP/repo.pass"
+  export RB_RESTIC="$REAL_RESTIC"
+
+  rb run; rc=$?
+  check "real restic: a first backup into the original repository" "$rc" "0"
+  n_old="$(rr -r "$RBASE" --password-file "$RTP/repo.pass" snapshots --json 2>/dev/null | count)"
+
+  rot_request
+  rb handle-trigger rotate-key; rc=$?
+  check "real restic: the rotation succeeds" "$rc" "0"
+  (( rc == 0 )) || rout
+  check "…and waits for the new key's confirmation" "$(rjson rotation.status)" "awaiting_ack"
+  NEWREPO="$(env_repo)"
+  [[ "$NEWREPO" =~ ^$RBASE/key-[0-9]{8}T[0-9]{6}Z$ ]] \
+    && ok "…backup.env points at <destination>/key-<stamp>" || ko "…backup.env points at <destination>/key-<stamp>" "$NEWREPO"
+  newkey="$(head -1 "$RTP/repo.pass")"
+  [[ -n "$newkey" && "$newkey" != "the-old-key" ]] && ok "…repo.pass holds a new key" || ko "…repo.pass holds a new key"
+  check "…the one shown in the app" "$(rjson key_reveal)" "$newkey"
+  check "…every snapshot was copied" "$(rjson rotation.snapshots)" "$n_old"
+  check "…the proof run counts as the latest backup" "$(rjson last_run.status)" "success"
+  n_new="$(rr -r "$NEWREPO" --password-file "$RTP/repo.pass" snapshots --json 2>/dev/null | count)"
+  (( ${n_new:-0} >= n_old )) && ok "…the new repository holds the snapshots" || ko "…the new repository holds the snapshots" "$n_new < $n_old"
+  if rr -r "$NEWREPO" --password-file "$RTP/repo.pass.previous" cat config >/dev/null 2>&1; then
+    ko "…the old key does NOT open the new repository (new master key)"
+  else
+    ok "…the old key does NOT open the new repository (new master key)"
+  fi
+  rr -r "$RBASE" --password-file "$RTP/repo.pass.previous" cat config >/dev/null 2>&1 \
+    && ok "…until confirmed, the old repository is intact" || ko "…until confirmed, the old repository is intact"
+  rr -r "$NEWREPO" --password-file "$RTP/repo.pass" restore latest --tag minio --target "$WORK/rr-restore" >/dev/null 2>&1
+  check "…the documents come back from the new repository" \
+    "$(cat "$WORK/rr-restore$MINIO_DATA/suite-366/file.bin" 2>/dev/null)" "object"
+
+  : > "$RTB/ack-key-requested"
+  rb handle-trigger ack-key; rc=$?
+  check "real restic: confirming the new key succeeds" "$rc" "0"
+  (( rc == 0 )) || rout
+  check "…the rotation is over" "$(rjson rotation.status)" "idle"
+  [[ -z "$(rjson key_reveal)" ]] && ok "…the key is no longer shown" || ko "…the key is no longer shown"
+  [[ ! -e "$RTP/repo.pass.previous" ]] && ok "…the previous key is gone from the box" || ko "…the previous key is gone from the box"
+  check "…of the old repository, only the new one is left at the destination" \
+    "$(ls -A "$RBASE")" "$(basename "$NEWREPO")"
+  # The old key as a departed administrator would have kept it.
+  printf 'the-old-key\n' > "$WORK/kept-old-key"
+  if rr -r "$RBASE" --password-file "$WORK/kept-old-key" cat config >/dev/null 2>&1; then
+    ko "…the old key opens nothing any more"
+  else
+    ok "…the old key opens nothing any more"
+  fi
+  rr -r "$NEWREPO" --password-file "$RTP/repo.pass" check >/dev/null 2>&1 \
+    && ok "…while the new repository is intact" || ko "…while the new repository is intact"
+
+  rb run; rc=$?
+  check "real restic: the next nightly run goes into the new repository" "$rc" "0"
+
+  # A second rotation sits beside the first, and its confirmation removes it.
+  sleep 1
+  rot_request
+  rb handle-trigger rotate-key; rc=$?
+  check "real restic: a second rotation succeeds" "$rc" "0"
+  (( rc == 0 )) || rout
+  NEW2="$(env_repo)"
+  check "…beside the first one, not inside it" "$(dirname "$NEW2")" "$RBASE"
+  : > "$RTB/ack-key-requested"
+  rb handle-trigger ack-key
+  check "…and confirming it destroys the first" "$(ls -A "$RBASE")" "$(basename "$NEW2")"
+
+  # A new repository that cannot be created: nothing changes, nothing is shown.
+  if [[ "$(/usr/bin/id -u)" != "0" ]]; then
+    key_before="$(cat "$RTP/repo.pass")"
+    chmod 0555 "$RBASE"
+    sleep 1
+    rot_request
+    rb handle-trigger rotate-key; rc=$?
+    chmod 0755 "$RBASE"
+    check "a rotation whose new repository cannot be created fails" "$rc" "1"
+    check "…the state says so" "$(rjson rotation.status)" "failed"
+    contains "…and why" "could not be created" "$(rjson rotation.error)"
+    check "…repo.pass is unchanged" "$(cat "$RTP/repo.pass")" "$key_before"
+    check "…backup.env is unchanged" "$(env_repo)" "$NEW2"
+    check "…no half-made key is left" "$([[ -e "$RTP/repo.pass.next" ]] && echo present || echo gone)" "gone"
+    [[ -z "$(rjson key_reveal)" ]] && ok "…and no key is shown" || ko "…and no key is shown"
+  fi
+  unset RB_RESTIC
+else
+  printf '  \033[33mSKIP\033[0m key rotation with a real restic (no restic on PATH)\n'
+fi
 
 echo "== real restic round trip (skipped if restic is absent) =="
 if PATH="$ORIG_PATH" command -v restic >/dev/null 2>&1; then
