@@ -6,10 +6,10 @@
   "updater_sha256": "0397227e6ba5e8a35996aa39c0ca3ab368cd717dde0269685fc5661129c68487",
   "backup_sha256": "28ce472970abdf2977d18957b59d56e9193c73d0c24cd424cd62f649ab4e3325",
   "host_layer_sha256": "f501beb5287fd96fa122480b62f4ba9fb14722466ee1ae8e5a66f0e45624f5a0",
-  "serial": "1796408391",
-  "expires": "2027-12-04T18:19:51Z",
+  "serial": "1796408760",
+  "expires": "2027-12-04T18:26:00Z",
   "restic_version": "0.19.1",
   "restic_sha256_arm64": "a5f64aaab53d51e311fa3829124c5b703f2d14cf187d8640b6be3b2b49376465",
   "restic_sha256_amd64": "f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c",
-  "notes": "Suite 366 1.37.2, chart 0.12.1. New optional AI model: Qwen4 35B-A3B, released on 2026-12-04, to choose on the model page or with switch-model.sh qwen4. With it, agents reason lightly before they act and still answer about three times faster than with the default model (12 s against 34 s at the median on our agent scenarios, with the success rate of the default model when it reasons). The default model does not change and nothing is downloaded until you switch; the first switch downloads 57 GB for the model and its engine image while the current model keeps running. It stays optional: the model is new, its engine is a development build of vLLM, and it leaves 11 GiB of free memory where the default leaves 34. Agents: sub-agents keep notes of their work from one step to the next; the web search tool (SerpAPI) is removed, reading web pages and the browser stay. Chat: deleted PersonIA and members who left no longer appear in the pickers. Updating restarts the application, with no database migration; the AI models keep running."
+  "notes": "Suite 366 1.37.2, chart 0.12.1. New optional AI model: Qwen4 35B-A3B, released on 2026-12-04, to choose on the model page or with switch-model.sh qwen4. With it, agents reason lightly before they act and still answer about three times faster than with the default model (12 s against 34 s at the median on our agent scenarios, with the success rate of the default model when it reasons). The default model does not change and nothing is downloaded until you switch; the first switch downloads the model (57 GB) and its engine image while the current model keeps running. It stays optional: the model is new, its engine is a development build of vLLM, and it leaves 7 to 8 GiB of memory available on the box where the default leaves 29. Agents: sub-agents keep notes of their work from one step to the next; the web search tool (SerpAPI) is removed, reading web pages and the browser stay. Chat: deleted PersonIA and members who left no longer appear in the pickers. Updating restarts the application, with no database migration; the AI models keep running."
 }
