@@ -93,6 +93,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     serve)
       shift
       [[ $# -ge 1 ]] || { echo "usage: hf-offline.sh serve MODEL [vllm serve flags…]" >&2; exit 64; }
+      # A first download over plain HTTPS, not Xet: some networks reset
+      # hf_xet's TLS connections and nothing else's (serve-llm.sh says what
+      # was seen). The generative engine sets the same in serve-llm.sh.
+      export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
       hf_offline_unless_hub "$1"
       exec vllm serve "$@"
       ;;

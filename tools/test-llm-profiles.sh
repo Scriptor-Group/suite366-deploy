@@ -166,6 +166,13 @@ for pair in qwen27b:25 rallm:25 qwen4:65 orcasaq:15 orcasaq-batch:15 flash-next:
   check "${pair%%:*} : ${pair##*:} Go sur disque" "$LLM_P_DISK_GB" "${pair##*:}"
 done
 
+# Qui télécharge son checkpoint avant que le moteur courant ne s'arrête : les deux recettes qui
+# font leur propre `hf download` (serve-llm.sh). Les autres laissent `vllm serve` le faire.
+for pair in qwen27b:0 rallm:0 qwen4:1 orcasaq:0 orcasaq-batch:0 flash-next:1 gemma:0; do
+  llm_profile_apply "${pair%%:*}" "$UNIFIED" "$FLASH"
+  check "${pair%%:*} : préchargement = ${pair##*:}" "$LLM_P_PREFETCH" "${pair##*:}"
+done
+
 if llm_profile_apply bogus "$UNIFIED" "$FLASH" 2>/dev/null; then
   ko "llm_profile_apply refuse un profil inconnu"
 else
@@ -237,7 +244,7 @@ if [[ "$Q4REV" =~ ^[0-9a-f]{40}$ ]]; then ok "qwen4 : révision épinglée par s
 Q4="$(mktemp -d)"; q4snap="$Q4/hub/models--the-model/snapshots/$Q4REV"; mkdir -p "$q4snap"
 printf '{"weight_map":{"w":"w.safetensors"}}' > "$q4snap/model.safetensors.index.json"
 : > "$q4snap/config.json"; : > "$q4snap/w.safetensors"
-printf '#!/bin/sh\necho "hf $*"\n' > "$STUB/hf"; chmod +x "$STUB/hf"
+printf '#!/bin/sh\necho "hf $* xet_off=${HF_HUB_DISABLE_XET:-unset}"\n' > "$STUB/hf"; chmod +x "$STUB/hf"
 q4="$(HF_HOME="$Q4" serve qwen4)"
 contains "qwen4 : sert le snapshot épinglé du disque"  "$q4" "serve $q4snap --host 0.0.0.0"
 contains "qwen4 : garde l'id que l'app connaît"        "$q4" "--served-model-name the-model"
@@ -257,12 +264,43 @@ absent   "qwen4 : pas les réglages non mesurés des autres recettes" "$q4" "--m
 absent   "qwen4 : pas le gabarit Gemma"                "$q4" "tool_chat_template_gemma4"
 # Un shard manquant (téléchargement coupé) : le lanceur relance le téléchargement à la révision
 # épinglée, et refuse de servir si le checkpoint reste incomplet.
+# Téléchargement seul (switch-model.sh, avant d'arrêter le moteur courant) : checkpoint complet,
+# rien à télécharger, sortie 0, et surtout aucun moteur lancé.
+q4d="$(HF_HOME="$Q4" LLM_DOWNLOAD_ONLY=1 serve qwen4)"; q4drc=$?
+check    "qwen4 téléchargement seul : sort en 0"          "$q4drc" "0"
+contains "qwen4 téléchargement seul : le dit"            "$q4d" "download only, not serving"
+absent   "qwen4 téléchargement seul : aucun moteur lancé" "$q4d" "serve $q4snap"
+absent   "qwen4 téléchargement seul : complet, rien téléchargé" "$q4d" "hf download"
 rm "$q4snap/w.safetensors"
 q4i="$(HF_HOME="$Q4" serve qwen4)"; q4rc=$?
 contains "qwen4 : checkpoint incomplet, téléchargement à la révision épinglée" "$q4i" "hf download the-model --revision $Q4REV"
+# 07/12/2026, box cliente : le réseau coupait chaque poignée TLS de hf_xet vers cas-server, rien
+# d'autre ; une heure de bascule pour 0 octet. Le téléchargement passe en HTTPS simple.
+contains "qwen4 : téléchargement sans Xet"             "$q4i" "xet_off=1"
+q4x="$(HF_HOME="$Q4" HF_HUB_DISABLE_XET=0 serve qwen4)"
+contains "qwen4 : …sauf si l'environnement en décide"  "$q4x" "xet_off=0"
 absent   "qwen4 : checkpoint resté incomplet, rien n'est servi" "$q4i" "serve $q4snap"
 check    "qwen4 : …et le conteneur sort en erreur"     "$q4rc" "1"
+q4di="$(HF_HOME="$Q4" LLM_DOWNLOAD_ONLY=1 serve qwen4)"; q4dirc=$?
+contains "qwen4 téléchargement seul : télécharge ce qui manque" "$q4di" "hf download the-model --revision $Q4REV"
+check    "qwen4 téléchargement seul : incomplet après coup ⇒ erreur" "$q4dirc" "1"
+absent   "qwen4 téléchargement seul : jamais de moteur" "$q4di" "serve $q4snap"
 rm -rf "$Q4" "$STUB/hf"
+# Les recettes qui laissent le téléchargement à `vllm serve` : rien à précharger, et jamais de moteur
+# dans un conteneur de téléchargement.
+for p_ in qwen27b rallm orcasaq orcasaq-batch gemma; do
+  d_="$(LLM_DOWNLOAD_ONLY=1 serve "$p_")"; drc_=$?
+  check    "$p_ téléchargement seul : sort en 0"           "$drc_" "0"
+  contains "$p_ téléchargement seul : rien à précharger"   "$d_" "nothing to fetch ahead"
+  absent   "$p_ téléchargement seul : aucun moteur lancé"  "$d_" "--host 0.0.0.0"
+done
+fd="$(HF_HOME="$FN" LLM_DOWNLOAD_ONLY=1 serve flash-next)"; fdrc=$?
+check    "flash-next téléchargement seul : sort en 0"          "$fdrc" "0"
+absent   "flash-next téléchargement seul : aucun moteur lancé" "$fd" "serve $fsnap"
+# Le moteur lui-même hérite du même réglage pour les téléchargements de `vllm serve`.
+printf '#!/bin/sh\necho "xet_off=${HF_HUB_DISABLE_XET:-unset} $*"\n' > "$STUB/vllm"
+contains "qwen27b : vllm serve télécharge sans Xet" "$(serve qwen27b)" "xet_off=1 serve"
+printf '#!/bin/sh\necho "$*"\n' > "$STUB/vllm"
 for pair in "qwen27b:$q" "rallm:$r" "qwen4:$q4" "orcasaq:$o" "orcasaq-batch:$b" "flash-next:$f" "gemma:$g"; do
   n="$(grep -o -- '--enable-prompt-tokens-details' <<<"${pair#*:}" | wc -l)"
   check "${pair%%:*} : cached_tokens dans l'usage (drapeau commun, une fois)" "$n" "1"
@@ -307,7 +345,7 @@ seed() { # seed MODEL [sans-config] -> un cache HF où refs/main nomme un snapsh
 engine() { # engine CURL_RC ARGS… -> hf-offline.sh ARGS, Hub joignable ou non
   local rc="$1"; shift
   : > "$CURL_LOG"; : > "$CURL_STDIN"
-  env -u HF_HUB_OFFLINE -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN -u HF_ENDPOINT \
+  env -u HF_HUB_OFFLINE -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN -u HF_ENDPOINT -u HF_HUB_DISABLE_XET \
     PATH="$HSTUB:$PATH" HF_HOME="$HF/home" CURL_RC="$rc" "${ENGINE_ENV[@]}" \
     bash "$REPO_ROOT/llm/hf-offline.sh" "$@" 2>&1
 }
@@ -348,6 +386,16 @@ contains "…il passe par stdin (-K -)"                   "$(cat "$CURL_STDIN")"
 ENGINE_ENV=(HF_ENDPOINT=https://hub.example); e="$(engine 0 serve org/model)"
 contains "HF_ENDPOINT est respecté par la sonde"        "$(cat "$CURL_LOG")" "https://hub.example/api/models/org/model"
 ENGINE_ENV=(HF_PROBE_TIMEOUT=5)
+
+# 07/12/2026 : un réseau client coupait chaque connexion TLS de hf_xet (les deux images l'ont).
+# Le premier téléchargement de l'embed et de la transcription passe en HTTPS simple, lui aussi.
+printf '#!/bin/sh\necho "xet_off=${HF_HUB_DISABLE_XET:-unset} $*"\n' > "$HSTUB/vllm"
+e="$(engine 6 serve org/absent)"
+contains "embed/transcription : téléchargement sans Xet" "$e" "xet_off=1 serve org/absent"
+ENGINE_ENV=(HF_HUB_DISABLE_XET=0); e="$(engine 6 serve org/absent)"
+contains "…sauf si l'environnement en décide"            "$e" "xet_off=0 serve org/absent"
+ENGINE_ENV=(HF_PROBE_TIMEOUT=5)
+printf '#!/bin/sh\necho "offline=${HF_HUB_OFFLINE:-unset} $*"\n' > "$HSTUB/vllm"
 
 # Une image sans curl ne peut pas sonder : elle démarre comme avant, pas hors-ligne.
 NOCURL="$HF/nocurl"; mkdir -p "$NOCURL"

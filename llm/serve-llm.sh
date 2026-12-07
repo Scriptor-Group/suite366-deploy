@@ -14,6 +14,34 @@
 set -euo pipefail
 : "${LLM_PROFILE:?}" "${LLM_MODEL:?}" "${LLM_MAX_MODEL_LEN:?}" "${LLM_MAX_NUM_SEQS:?}" "${LLM_GPU_MEM_UTIL:?}"
 
+# Downloads go over plain HTTPS, not Xet. hf_xet is the Hub's chunked transfer
+# client (in both images: 1.6.0 in the unified one, 1.8.0 in Qwen4's), and some
+# networks reset its TLS connections to cas-server.xethub.hf.co while letting
+# every other client through. Seen on a client box (2026-12-07): the exact
+# ClientHello hf_xet sends, replayed from the box, was reset 3 times out of 3;
+# the same bytes from two other networks got an answer; curl, Python's own
+# HTTPS, uv and openssl all went through from the box. The engine's download
+# sat through the switch's whole hour with 0 bytes on disk. With Xet off the
+# same 60 GB came from the Hub's bridge in ~25 min. An environment that sets
+# the variable keeps its value.
+export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
+
+# LLM_DOWNLOAD_ONLY=1: fetch the checkpoint, then exit 0 without serving.
+# switch-model.sh runs this script that way, in a throwaway container, BEFORE
+# it stops the running engine (prefetch_checkpoint there): a first switch to
+# Qwen4 used to download its 60 GB inside the new engine, with the previous one
+# already gone and the switch's 60-minute deadline running — an hour without a
+# model and a rollback on that client box. Only the recipes that download
+# their own checkpoint (`hf download` below: qwen4, flash-next; LLM_P_PREFETCH
+# in profiles.sh) fetch anything here; the others leave it to `vllm serve`.
+# Every recipe calls this right before its `exec vllm serve`: a container
+# started to download never starts an engine.
+download_only_exit() { # download_only_exit WHAT -> exits 0 on a download-only run
+  [[ "${LLM_DOWNLOAD_ONLY:-}" == 1 ]] || return 0
+  echo ">> download only, not serving: $1"
+  exit 0
+}
+
 # A checkpoint that is on disk must not wait for the Hugging Face Hub: when the
 # Hub does not answer, serve what the disk holds (hf-offline.sh says why, and
 # what a boot without it cost). Guarded: a container created before the compose
@@ -61,6 +89,7 @@ case "$LLM_PROFILE" in
     # No --quantization: the ModelOpt mixed NVFP4/FP8 recipe is read from
     # hf_quant_config.json. No --trust-remote-code: config.json carries no
     # auto_map, vLLM's own handler loads this architecture.
+    download_only_exit "vllm serve downloads $LLM_MODEL itself — nothing to fetch ahead"
     exec vllm serve "$LLM_MODEL" "${common[@]}" \
       --kv-cache-dtype fp8 \
       --max-num-batched-tokens 8192 \
@@ -102,6 +131,7 @@ PY
       complete || { echo ">> the download ended without every shard — see above" >&2; exit 1; }
     fi
     echo ">> checkpoint: $snap"
+    download_only_exit "$LLM_MODEL@${QWEN4_REVISION:0:12} is complete on disk"
     export HF_HUB_OFFLINE=1
 
     # The HTTP front end vLLM wrote in Rust for this build: the one the model's
@@ -159,6 +189,7 @@ PY
     # vLLM's default loader, and 12 GB load in 56 s that way — not worth
     # validating a second loader. Text-only checkpoint: no vision tower to
     # budget for.
+    download_only_exit "vllm serve downloads $LLM_MODEL itself — nothing to fetch ahead"
     exec vllm serve "$LLM_MODEL" "${common[@]}" \
       --kv-cache-dtype fp8 \
       --max-num-batched-tokens 8192 \
@@ -216,6 +247,7 @@ PY
       snap="$(snapshot)"
     fi
     echo ">> checkpoint: $snap"
+    download_only_exit "$LLM_MODEL is on disk"
     export VLLM_PLE_MMAP_DIR="$snap"
 
     # torch.compile splitting ops for the v0.29 base: the recipe's list plus the
@@ -254,6 +286,7 @@ PY
     # the 0.19 nightly used (every layer full-attention in the cache, ~313k
     # tokens of KV at 0.45 instead of ~3M) and the hit is back. Measured
     # 2026-10-06; re-test before removing on a newer base.
+    download_only_exit "vllm serve downloads $LLM_MODEL itself — nothing to fetch ahead"
     exec vllm serve "$LLM_MODEL" "${common[@]}" \
       --trust-remote-code \
       --dtype auto \

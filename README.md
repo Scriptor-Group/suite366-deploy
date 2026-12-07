@@ -640,7 +640,16 @@ Spark into 16 GiB of swap and a load of 74 and took the app down with it. The
 previous engine is about to be replaced anyway; if the build fails it is brought
 back and nothing else has moved.
 The first start on a model whose checkpoint is not on disk downloads it
-(~133 GB for Flash-Next, 25 min at 85 MB/s). The switch refuses to start that
+(~133 GB for Flash-Next, 25 min at 85 MB/s). For `qwen4` and `flash-next`,
+whose recipes download their own checkpoint (`LLM_P_PREFETCH=1`), the switch
+does it **before stopping the running engine**: `llm/serve-llm.sh` runs with
+`LLM_DOWNLOAD_ONLY=1` in a throwaway container (`suite366-llm-prefetch`), the
+model page shows the gigabytes on disk so far, and a failed download leaves the
+box on its current model (asking again resumes it). Until 2026-12-07 that
+download ran inside the new engine, with the old one already stopped and an
+hour to come up. Every download goes over plain HTTPS (`HF_HUB_DISABLE_XET=1`,
+set by `serve-llm.sh` and `hf-offline.sh`): a client network reset every TLS
+connection of the Hub's Xet client, and nothing else. The switch refuses to start that
 download when the filesystem under `MODELS_DIR` has less than the profile's
 `LLM_P_DISK_GB` (`llm/profiles.sh`: 25 / 15 / 15 / 140 / 20 GB) plus a 10 GB
 margin free — checked before anything has moved, and `--dry-run` prints the
