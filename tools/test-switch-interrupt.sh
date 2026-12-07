@@ -21,7 +21,9 @@
 #   • a "running" with no switch in flight (a box from before the record) is
 #     marked as interrupted instead of spinning for ever;
 #   • one switch at a time: a second one is refused while the first holds the
-#     lock, and `recover` leaves a live switch alone.
+#     lock, and `recover` leaves a live switch alone;
+#   • a profile that downloads its own checkpoint (qwen4) fetches it BEFORE
+#     any engine is stopped, and a failed download changes nothing.
 #
 #   tools/test-switch-interrupt.sh
 # =============================================================================
@@ -57,6 +59,12 @@ case "$1 $2" in
       fi
     fi
     case "$3" in *Health*) echo healthy ;; *Status*) echo running ;; *) echo img ;; esac ;;
+  "run --rm")
+    # The checkpoint download (prefetch_checkpoint). What the engine runs
+    # meanwhile is in the log: the order is what matters.
+    echo "docker-run token-env=${HUGGING_FACE_HUB_TOKEN:-unset}" >> "$DATA_DIR/docker.log"
+    [[ -e "$DATA_DIR/prefetch-fail" ]] && exit 1
+    exit 0 ;;
   "image inspect")
     if [[ "$3" == "-f" && "$4" == *suite366.unified* ]]; then
       case "$5" in *suite-366-vllm*|*vllm-unified*) echo 1 ;; esac
@@ -246,6 +254,52 @@ contains "…at every start" "$U" "WantedBy=multi-user.target"
 contains "…without a start timeout (a first download is an hour)" "$U" "TimeoutStartSec=0"
 contains "it is enabled" "$(cat "$B/docker.log")" "systemctl enable suite366-llm-switch-recover.service"
 contains "the app's trigger unit is still written" "$(cat "$B/systemd/suite366-llm-switch.path" 2>/dev/null)" "PathExists=$B/llm-state/switch-requested"
+
+# --- 8. a first switch to a profile that downloads its own checkpoint ------------------
+# A client box, 2026-12-07: a switch to qwen4 stopped qwen27b, then waited an hour
+# for an engine that was downloading 60 GB (and getting 0 bytes), then rolled
+# back. The checkpoint is now fetched first, while the current model serves.
+echo "== a first switch to qwen4: the checkpoint first, the engine after =="
+Q4="Qwen/Qwen4-35B-A3B-FP8"
+B="$WORK/prefetch"; mkbox "$B"
+# The models--… directory keeps the disk check off the test machine's own disk.
+mkdir -p "$B/models/hub/models--${Q4//\//--}"; echo "HF_TOKEN=hf_TESTSECRET" >> "$B/llm/.env"
+out="$(sw "$B" qwen4 --dry-run)"
+contains "the plan says when the checkpoint is fetched" "$out" "checkpoint: fetched first, in suite366-llm-prefetch"
+out="$(sw "$B" qwen4)"; rc=$?
+L="$(cat "$B/docker.log")"
+check "exits 0" "$rc/$(st "$B" status)/$(envv "$B" LLM_PROFILE)" "0/success/qwen4"
+contains "the download runs serve-llm.sh in download-only mode" "$L" "-e LLM_DOWNLOAD_ONLY=1 -e LLM_PROFILE=qwen4 -e LLM_MODEL=$Q4"
+contains "…from the profile's own image" "$L" "--entrypoint /bin/bash vllm/vllm-openai@sha256:"
+contains "…on the box's checkpoints" "$L" "-v $B/models:/root/.cache/huggingface"
+contains "the token reaches it through the environment" "$L" "docker-run token-env=hf_TESTSECRET"
+absent "…never on docker's argv" "$(grep -v '^docker-run token-env' <<<"$L")" "hf_TESTSECRET"
+first_run="$(grep -n 'docker run --rm' <<<"$L" | head -1 | cut -d: -f1)"
+first_stop="$(grep -n -E 'rm -sf vllm-stt|force-recreate vllm-llm' <<<"$L" | head -1 | cut -d: -f1)"
+if [[ -n "$first_run" && -n "$first_stop" && "$first_run" -lt "$first_stop" ]]; then
+  ok "the checkpoint is fetched BEFORE any engine is stopped"
+else
+  ko "the checkpoint is fetched BEFORE any engine is stopped" "download at line ${first_run:-none}, first stop at line ${first_stop:-none}"
+fi
+
+echo "== …and a download that fails changes nothing =="
+B="$WORK/prefetch-fail"; mkbox "$B"
+mkdir -p "$B/models/hub/models--${Q4//\//--}"; : > "$B/prefetch-fail"
+out="$(sw "$B" qwen4)"; rc=$?
+L="$(cat "$B/docker.log")"
+check "exits 1" "$rc" "1"
+check ".env is still on qwen27b" "$(envv "$B" LLM_PROFILE)" "qwen27b"
+absent "no engine was stopped or recreated" "$L" "force-recreate"
+absent "…not even the transcription engine" "$L" "rm -sf vllm-stt"
+check "state: error" "$(st "$B" status)/$(st "$B" target)" "error/qwen4"
+contains "…that says the current model is unchanged" "$(st "$B" message)" "could not be downloaded; the current model is unchanged"
+check "no record of a switch in flight" "$(leftovers "$B")" "0"
+check "the chart values never moved" "$(chartv "$B")" "$QWEN"
+
+echo "== a profile that leaves the download to vllm serve fetches nothing ahead =="
+B="$WORK/noprefetch"; mkbox "$B"
+sw "$B" rallm >/dev/null
+absent "no download container for rallm" "$(cat "$B/docker.log")" "docker run --rm"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ "$fail" == 0 ]]

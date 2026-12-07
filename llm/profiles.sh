@@ -134,7 +134,10 @@ LLM_QWEN4_IMAGE="vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9
 # Dockerfile the image is built from, when NEEDS_BUILD is 1), SWAPPINESS
 # (empty = leave the host default), STT_MODEL (the transcription model served
 # next to it; empty = none), EMBED (1 = the embedding engine runs next to it,
-# 0 = it is taken down: the profile needs its memory), DISK_GB (what the
+# 0 = it is taken down: the profile needs its memory), PREFETCH (1 = the
+# recipe downloads its checkpoint itself — `hf download` in serve-llm.sh — so
+# switch-model.sh fetches it before it stops the running engine; 0 = `vllm
+# serve` downloads it at the engine's first start), DISK_GB (what the
 # checkpoint takes under MODELS_DIR once downloaded — the "On disk" row of
 # the README's table, rounded up to cover the hub's blobs/ + snapshots/
 # layout; switch-model.sh refuses to start a first download that cannot
@@ -186,6 +189,7 @@ llm_profile_apply() {
       # 34 GiB free measured next to it.
       LLM_P_STT_MODEL="$LLM_STT_MODEL_DEFAULT"
       LLM_P_EMBED="1"
+      LLM_P_PREFETCH="0"
       # 21.9 GB on disk.
       LLM_P_DISK_GB="25"
       ;;
@@ -226,6 +230,7 @@ llm_profile_apply() {
       LLM_P_SWAPPINESS=""
       LLM_P_STT_MODEL="$LLM_STT_MODEL_DEFAULT"
       LLM_P_EMBED="1"
+      LLM_P_PREFETCH="0"
       # 21.9 GB on disk.
       LLM_P_DISK_GB="25"
       ;;
@@ -280,9 +285,12 @@ llm_profile_apply() {
       LLM_P_SWAPPINESS=""
       LLM_P_STT_MODEL="$LLM_STT_MODEL_DEFAULT"
       LLM_P_EMBED="1"
-      # 57 GB on disk (33 shards). The first start downloads them; the Hub
-      # served this repository at 5-8 MiB/s the day it came out, i.e. well
-      # past the hour a switch waits — the download resumes on the next try.
+      LLM_P_PREFETCH="1"
+      # 57 GB on disk (33 shards; 60 GB for the whole repository, which is
+      # what `hf download` fetches). switch-model.sh downloads it before it
+      # stops the running engine, with no deadline: the Hub served this
+      # repository at 5-8 MiB/s the day it came out, well past the hour the
+      # new engine is given to come up. A cut download resumes on the next try.
       LLM_P_DISK_GB="65"
       ;;
     orcasaq)
@@ -323,6 +331,7 @@ llm_profile_apply() {
       LLM_P_SWAPPINESS=""
       LLM_P_STT_MODEL="$LLM_STT_MODEL_DEFAULT"
       LLM_P_EMBED="1"
+      LLM_P_PREFETCH="0"
       # 12.3 GB on disk.
       LLM_P_DISK_GB="15"
       ;;
@@ -362,6 +371,7 @@ llm_profile_apply() {
       # Both side engines down: 0.80 is their memory.
       LLM_P_STT_MODEL=""
       LLM_P_EMBED="0"
+      LLM_P_PREFETCH="0"
       # The same checkpoint as orcasaq: 12.3 GB on disk.
       LLM_P_DISK_GB="15"
       ;;
@@ -390,6 +400,7 @@ llm_profile_apply() {
       # 5 GiB free and swap already in use: nothing else fits beside it.
       LLM_P_STT_MODEL=""
       LLM_P_EMBED="1"
+      LLM_P_PREFETCH="1"
       # 123.5 GB on disk: the one profile whose first download can fill a
       # disk that already holds two other checkpoints.
       LLM_P_DISK_GB="140"
@@ -428,6 +439,7 @@ llm_profile_apply() {
       # used, 35 s of French transcribed in 2.6 s through the proxy.
       LLM_P_STT_MODEL="$LLM_STT_MODEL_DEFAULT"
       LLM_P_EMBED="1"
+      LLM_P_PREFETCH="0"
       # 18 GB on disk.
       LLM_P_DISK_GB="20"
       ;;

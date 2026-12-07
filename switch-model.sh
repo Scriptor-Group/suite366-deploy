@@ -399,6 +399,66 @@ build_with_engines_down() { # build_with_engines_down LABEL -> 0, or 1 with the 
   return 1
 }
 
+# The checkpoint, before the running engine is stopped. Until 2026-12-07 a
+# profile whose recipe downloads its own checkpoint (LLM_P_PREFETCH: Qwen4's
+# 60 GB, Flash-Next's 133) fetched it inside the NEW engine, i.e. after step 3
+# had stopped the old one, against the 60 minutes that engine is given to
+# report healthy. On a client box the download never started (hf_xet reset by
+# the network, see hf-offline.sh): an hour with no model at all, then a
+# rollback. Now serve-llm.sh runs first in a throwaway container from the
+# profile's image with LLM_DOWNLOAD_ONLY=1 — the same code and the same
+# completeness check the engine runs, so a checkpoint already complete costs a
+# container start — while the current model keeps serving (Flash-Next's build
+# has stopped it already; that is the build's doing, not this). No deadline:
+# a slow Hub only makes the wait longer. A failure changes nothing and says
+# so. The download resumes where a previous try stopped (the hub's own
+# .incomplete files), so asking again continues it.
+PREFETCH_CONTAINER="suite366-llm-prefetch"
+prefetch_checkpoint() { # prefetch_checkpoint LABEL -> 0 complete on disk, 1 not (the previous engines are up)
+  local label="$1" models_dir repo serving="" pid rc got
+  [[ "$LLM_P_PREFETCH" == "1" ]] || return 0
+  models_dir="$(env_get MODELS_DIR)"
+  if [[ -z "$models_dir" ]]; then
+    warn "MODELS_DIR is not set in .env — the $label engine downloads its checkpoint at its first start."
+    return 0
+  fi
+  repo="$models_dir/hub/models--${LLM_P_MODEL//\//--}"
+  if [[ "$(docker inspect -f '{{.State.Status}}' suite366-vllm-llm 2>/dev/null || true)" == running ]]; then
+    serving=" — the current model keeps running"
+  fi
+  # A run cut short (Ctrl-C on a manual run) can leave its container behind.
+  docker rm -f "$PREFETCH_CONTAINER" >/dev/null 2>&1 || true
+  log "Fetching the $LLM_P_MODEL checkpoint, unless it is complete on disk (~${LLM_P_DISK_GB} GB the first time)"
+  # The token through docker's environment (-e NAME), never on its argv.
+  HUGGING_FACE_HUB_TOKEN="$(env_get HF_TOKEN)" docker run --rm --name "$PREFETCH_CONTAINER" \
+    -e HUGGING_FACE_HUB_TOKEN -e HF_HUB_DISABLE_TELEMETRY=1 -e HF_HUB_DISABLE_PROGRESS_BARS=1 \
+    -e LLM_DOWNLOAD_ONLY=1 \
+    -e LLM_PROFILE="$TARGET" -e LLM_MODEL="$LLM_P_MODEL" \
+    -e LLM_MAX_MODEL_LEN="$LLM_P_MAX_MODEL_LEN" -e LLM_MAX_NUM_SEQS="$LLM_P_MAX_NUM_SEQS" \
+    -e LLM_GPU_MEM_UTIL="$LLM_P_GPU_MEM_UTIL" \
+    -v "$models_dir:/root/.cache/huggingface" -v "$LLM_DIR/serve-llm.sh:/app/serve-llm.sh:ro" \
+    --entrypoint /bin/bash "$LLM_P_IMAGE" /app/serve-llm.sh &
+  pid=$!
+  # What the admin watching the UI sees: the bytes on disk so far, every tick
+  # (and the reason for no progress bars above: they would fill this unit's
+  # journal with carriage returns).
+  while kill -0 "$pid" 2>/dev/null; do
+    got="$(du -sb "$repo" 2>/dev/null | cut -f1)"
+    publish_state running "$label" "downloading the $label checkpoint ($(( ${got:-0} / 1000000000 )) of ~${LLM_P_DISK_GB} GB)$serving"
+    sleep 10
+  done
+  rc=0; wait "$pid" || rc=$?
+  if [[ "$rc" == 0 ]]; then
+    info "checkpoint $LLM_P_MODEL complete on disk."
+    return 0
+  fi
+  warn "The $LLM_P_MODEL download failed (exit $rc) — see the container's output above."
+  # Back up if the build had stopped them; a no-op on engines that are running.
+  ( cd "$LLM_DIR" && docker compose up -d >/dev/null 2>&1 ) || true
+  publish_state error "$label" "the $label checkpoint could not be downloaded; the current model is unchanged — asking again resumes the download"
+  return 1
+}
+
 # The transcription keys, ALL of them: a box installed before transcription
 # existed has none, and the compose interpolates every one.
 set_env_stt_keys() {
@@ -1048,6 +1108,11 @@ if [[ "$DRY_RUN" == 1 ]]; then
   else
     warn "disk: $DISK_NOTE — the switch would refuse to start."
   fi
+  if [[ "$LLM_P_PREFETCH" == "1" ]]; then
+    info "checkpoint: fetched first, in $PREFETCH_CONTAINER (unless complete on disk), before the running engine is stopped"
+  else
+    info "checkpoint: downloaded by the new engine at its first start, if it is not on disk"
+  fi
   if [[ -n "$LLM_P_STT_MODEL" ]]; then
     echo; info "transcription engine: $STT_IMAGE (the engine image)"
     info "transcription container: taken down first, then suite366-vllm-stt up after the engine is healthy"
@@ -1094,6 +1159,8 @@ fi
 # run got: with the record below written, the next start of the box finishes it.
 on_interrupt() {
   trap - TERM INT HUP
+  # A checkpoint download in flight: its container outlives the docker client.
+  docker rm -f "$PREFETCH_CONTAINER" >/dev/null 2>&1 || true
   if [[ -f "$PENDING" ]]; then
     publish_state error "$TARGET" "the switch to $TARGET was interrupted before its end — it is finished when the box starts again" || true
   else
@@ -1109,6 +1176,9 @@ trap on_interrupt TERM INT HUP
 # A pull (Qwen4's own image) leaves them running.
 build_with_engines_down "$TARGET" \
   || die "The $TARGET image could not be built or pulled; the previous engines are running. See the output above."
+# Then the checkpoint, while the current model still serves (prefetch_checkpoint).
+prefetch_checkpoint "$TARGET" \
+  || die "The $LLM_P_MODEL checkpoint could not be downloaded; nothing was switched. Re-run to resume: $0 $TARGET"
 
 # --- the record of the switch in flight ----------------------------------------
 # From here .env moves, and the box is mid-switch until the last line of this
@@ -1198,7 +1268,9 @@ publish_state running "$TARGET" "starting the $TARGET engine"
 log "Recreating suite366-vllm-llm on $TARGET"
 ( cd "$LLM_DIR" && docker compose up -d --force-recreate vllm-llm >/dev/null ) || rollback
 
-# Flash-Next's first boot downloads ~133 GB; the other two load in 2-5 min.
+# Qwen4 and Flash-Next are on disk by now (prefetch_checkpoint); the hour is
+# for a first download by `vllm serve` itself (the other profiles, 15-25 GB)
+# and Flash-Next's 10 min of loading. The rest load in 2-5 min.
 deadline=$(( $(date +%s) + 3600 ))
 log "Waiting for the engine to report healthy (up to 60 min on a first download)"
 while :; do
