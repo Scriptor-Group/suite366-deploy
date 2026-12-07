@@ -14,17 +14,6 @@
 set -euo pipefail
 : "${LLM_PROFILE:?}" "${LLM_MODEL:?}" "${LLM_MAX_MODEL_LEN:?}" "${LLM_MAX_NUM_SEQS:?}" "${LLM_GPU_MEM_UTIL:?}"
 
-# Downloads go over plain HTTPS, not Xet. hf_xet is the Hub's chunked transfer
-# client (in both images: 1.6.0 in the unified one, 1.8.0 in Qwen4's), and some
-# networks reset its TLS connections to cas-server.xethub.hf.co while letting
-# every other client through. Seen on a client box (2026-12-07): the exact
-# ClientHello hf_xet sends, replayed from the box, was reset 3 times out of 3;
-# the same bytes from two other networks got an answer; curl, Python's own
-# HTTPS, uv and openssl all went through from the box. The engine's download
-# sat through the switch's whole hour with 0 bytes on disk. With Xet off the
-# same 60 GB came from the Hub's bridge in ~25 min. An environment that sets
-# the variable keeps its value.
-export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
 
 # LLM_DOWNLOAD_ONLY=1: fetch the checkpoint, then exit 0 without serving.
 # switch-model.sh runs this script that way, in a throwaway container, BEFORE
@@ -44,15 +33,23 @@ download_only_exit() { # download_only_exit WHAT -> exits 0 on a download-only r
 
 # A checkpoint that is on disk must not wait for the Hugging Face Hub: when the
 # Hub does not answer, serve what the disk holds (hf-offline.sh says why, and
-# what a boot without it cost). Guarded: a container created before the compose
-# mounted that file has this script and not the other — it starts as it used to.
-# Not for qwen4: it serves a pinned snapshot by its path and asks the Hub
-# nothing once that snapshot is on disk (its recipe below).
+# what a boot without it cost). Not for qwen4: it serves a pinned snapshot by
+# its path and asks the Hub nothing once that snapshot is on disk (its recipe
+# below). The same file decides how a download travels: over Xet where a test
+# file comes down through it, plain HTTPS otherwise (hf_xet_unless_blocked).
+# Guarded: a container created before the compose mounted that file has this
+# script and not the other — it starts as it used to, downloading over HTTPS.
 hf_offline_lib="$(dirname "${BASH_SOURCE[0]}")/hf-offline.sh"
-if [[ -f "$hf_offline_lib" && "$LLM_PROFILE" != qwen4 ]]; then
+if [[ -f "$hf_offline_lib" ]]; then
   # shellcheck source=llm/hf-offline.sh
   source "$hf_offline_lib"
-  hf_offline_unless_hub "$LLM_MODEL"
+  if [[ "$LLM_PROFILE" != qwen4 ]]; then
+    hf_offline_unless_hub "$LLM_MODEL"
+    hf_transport_for "$LLM_MODEL"
+  fi
+else
+  hf_xet_unless_blocked() { export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"; }
+  hf_xet_unless_blocked
 fi
 
 # Shared by the five: bind, budgets, and the fact that the app never sends
@@ -127,6 +124,7 @@ PY
 
     if ! complete; then
       echo ">> $LLM_MODEL@${QWEN4_REVISION:0:12} is not (fully) on disk — downloading (one-time, ~57 GB; resumes where a previous try stopped)"
+      hf_xet_unless_blocked "$LLM_MODEL" "$QWEN4_REVISION"
       HF_HUB_OFFLINE=0 hf download "$LLM_MODEL" --revision "$QWEN4_REVISION"
       complete || { echo ">> the download ended without every shard — see above" >&2; exit 1; }
     fi

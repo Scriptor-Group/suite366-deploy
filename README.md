@@ -647,9 +647,18 @@ does it **before stopping the running engine**: `llm/serve-llm.sh` runs with
 model page shows the gigabytes on disk so far, and a failed download leaves the
 box on its current model (asking again resumes it). Until 2026-12-07 that
 download ran inside the new engine, with the old one already stopped and an
-hour to come up. Every download goes over plain HTTPS (`HF_HUB_DISABLE_XET=1`,
-set by `serve-llm.sh` and `hf-offline.sh`): a client network reset every TLS
-connection of the Hub's Xet client, and nothing else. The switch refuses to start that
+hour to come up.
+
+A client network reset every TLS connection of the Hub's Xet client
+(`hf_xet`, in both images) and nothing else's. So before any download, the
+engine tries Xet on the repository's smallest Xet-stored file (a few MB, into a
+throwaway cache, 30 s at most — `hf_xet_unless_blocked` in `llm/hf-offline.sh`):
+if it comes down, the download goes over Xet; if not, over plain HTTPS
+(`HF_HUB_DISABLE_XET=1`, the Hub's bridge). Measured on two Sparks: 1-2 s where
+Xet works, 30 s then HTTPS where it is cut. A start with nothing to download is
+not probed. `HF_HUB_DISABLE_XET` set in the environment wins either way.
+
+The switch refuses to start that
 download when the filesystem under `MODELS_DIR` has less than the profile's
 `LLM_P_DISK_GB` (`llm/profiles.sh`: 25 / 15 / 15 / 140 / 20 GB) plus a 10 GB
 margin free — checked before anything has moved, and `--dry-run` prints the

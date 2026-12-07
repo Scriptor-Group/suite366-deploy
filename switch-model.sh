@@ -404,7 +404,7 @@ build_with_engines_down() { # build_with_engines_down LABEL -> 0, or 1 with the 
 # 60 GB, Flash-Next's 133) fetched it inside the NEW engine, i.e. after step 3
 # had stopped the old one, against the 60 minutes that engine is given to
 # report healthy. On a client box the download never started (hf_xet reset by
-# the network, see serve-llm.sh): an hour with no model at all, then a
+# the network, see hf-offline.sh): an hour with no model at all, then a
 # rollback. Now serve-llm.sh runs first in a throwaway container from the
 # profile's image with LLM_DOWNLOAD_ONLY=1 — the same code and the same
 # completeness check the engine runs, so a checkpoint already complete costs a
