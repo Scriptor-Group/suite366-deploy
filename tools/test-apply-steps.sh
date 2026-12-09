@@ -87,6 +87,7 @@ restart_sandbox_api() { :; }
 reconcile_and_check_vllm_db() { seen reconcile_vllm; }
 install_units() { :; }
 converge_cluster_dns() { :; }
+converge_gc_proxy_policy() { :; }
 run_update_hooks() { seen hooks; }
 self_update() { :; }
 self_update_from_package() { :; }
