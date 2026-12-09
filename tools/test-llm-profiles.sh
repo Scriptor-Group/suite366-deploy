@@ -527,6 +527,13 @@ contains "compose : port dédié"                       "$C" '${BIND_IP}:${STT_P
 # de force et le conteneur tournerait pour tous les modèles.
 proxy_block="$(sed -n '/^  vllm-proxy:/,$p' "$REPO_ROOT/llm/docker-compose.yml")"
 absent   "compose : le proxy ne dépend pas de vllm-stt" "$proxy_block" "vllm-stt"
+# 09/12/2026 : embed et stt attendaient le seul LLM et chargeaient dans la même
+# seconde ; en qwen4 la somme des deux pics a figé gb10-c02nqm4 au démarrage.
+# La transcription attend l'embed, sans l'exiger (profil embed absent, embed mort).
+stt_deps="$(sed -n '/^  vllm-stt:/,/^  vllm-proxy:/p' "$REPO_ROOT/llm/docker-compose.yml" | sed -n '/^    depends_on:/,/^    healthcheck:/p')"
+contains "compose : stt attend le LLM"                "$stt_deps" "      vllm-llm:"
+contains "compose : stt attend aussi l'embed"         "$stt_deps" "      vllm-embed:"
+check    "compose : l'embed attendu sain, et non exigé" "$(grep -A2 '^      vllm-embed:$' <<<"$stt_deps" | tr -d ' ' | tr '\n' ' ')" "vllm-embed: condition:service_healthy required:false "
 
 N="$(cat "$REPO_ROOT/llm/nginx.conf")"
 contains "nginx : route /v1/audio/"                   "$N" "location /v1/audio/ {"
