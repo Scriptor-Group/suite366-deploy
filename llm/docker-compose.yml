@@ -258,11 +258,25 @@ services:
       - --load-format=fastsafetensors
       - --host=0.0.0.0
       - --port=8000
-    # After the LLM, for the same reason as the embed: one slice of the unified
-    # pool at a time.
+    # After the LLM AND after the embed, for the same reason as the embed: one
+    # engine loading into the unified pool at a time. Waiting for the LLM only
+    # started the embed and this engine in the same second, and their loading
+    # peaks add up: on gb10-c02nqm4 in `qwen4` (0.45 for the LLM) a boot went
+    # from ~82 to 120 GiB used out of 121, swap full, load 150-250, the box
+    # unreachable for hours — twice out of three boots (2026-12-07, 12-09).
+    # Once loaded, the three fit (6-7 GiB available). A switch is not affected:
+    # switch-model.sh already starts each side engine after the previous one is
+    # healthy. `required: false`, as for the proxy: with the `embed` profile off
+    # the service does not exist and this one must still start; an embed that
+    # dies or turns unhealthy is skipped too ("optional dependency ... failed
+    # to start"), so the transcription never waits on a broken embed for good.
+    # Not part of the container's definition: adding it recreates nothing.
     depends_on:
       vllm-llm:
         condition: service_healthy
+      vllm-embed:
+        condition: service_healthy
+        required: false
     healthcheck:
       test: ["CMD", "sh", "-c", "curl -fsS -m 3 http://localhost:8000/health || exit 1"]
       interval: 30s
