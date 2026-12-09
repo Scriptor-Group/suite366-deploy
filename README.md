@@ -1512,6 +1512,13 @@ app version).
   admin page included): prefer a name pinned to a narrow network. Between a
   change of the box's LAN address and the refresh that follows it (seconds,
   minutes when the box is busy), the new address is not yet denied.
+- **CVE-2026-126533** (kube-controller-manager up to v1.36.7, so every k3s
+  this installer has put on a box): a crafted ownerReference can send the
+  garbage collector's token, which reads every Secret, to a pod behind a proxy.
+  `update.sh` converges the advisory's `ValidatingAdmissionPolicy`
+  `deny-garbage-collector-proxy` (Deny) at the install, the daily check and
+  every apply. It stays after a k3s upgrade: the garbage collector never uses a
+  proxy, and nothing upgrades k3s on an installed box.
 - `/usr/local/share/suite366-local-ca.crt` is **0644** - a *public* CA cert,
   safe to scp to client machines as-is (no `sudo cat` needed).
 - The `curl|sudo bash` chain (k3s, Helm, this installer) relies on TLS +

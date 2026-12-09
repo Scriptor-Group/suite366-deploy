@@ -2665,6 +2665,80 @@ converge_cluster_dns() {
   [[ -z "$restart" ]] || restart_coredns "$restart"
 }
 
+# --- CVE-2026-126533: the garbage collector never goes through a proxy -----------
+# kube-controller-manager up to v1.36.7 (every k3s this product has installed:
+# K3S_VERSION is v1.36.2+k3s1) can be steered by a crafted ownerReference into
+# the pods, services or nodes proxy subresource while it looks up an owner. Its
+# token, which reads and writes every Secret of the cluster, then goes to
+# whatever answers behind that proxy. Creating one object and controlling a pod
+# is enough: on a box, any workload whose service account may create something.
+#
+# The mitigation is the upstream advisory's own (kubernetes/kubernetes#144790):
+# deny the proxy CONNECT to the two identities the garbage collector runs as. It
+# never makes such a request in normal operation, so the policy is in Deny from
+# the start. It stays: nothing upgrades k3s on an installed box, so for the
+# appliances already out there it is the fix, not a stopgap until the next k3s.
+# Converged by the install, the daily check and every apply. Best-effort: an API
+# that is down, or that does not serve ValidatingAdmissionPolicy (k3s before
+# 1.30), leaves it for the next run, and it never fails either.
+gc_proxy_policy() {
+  cat <<'EOF'
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: deny-garbage-collector-proxy
+  labels:
+    app.kubernetes.io/managed-by: suite366-deploy
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: ["v1"]
+      operations:  ["CONNECT"]
+      resources:   ["pods/proxy", "services/proxy", "nodes/proxy"]
+  matchConditions:
+  - name: garbage-collector
+    expression: >-
+      request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' ||
+      request.userInfo.username == 'system:kube-controller-manager'
+  validations:
+  - expression: "false"
+    message: "the garbage collector does not use proxy subresources (CVE-2026-126533)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: deny-garbage-collector-proxy
+  labels:
+    app.kubernetes.io/managed-by: suite366-deploy
+spec:
+  policyName: deny-garbage-collector-proxy
+  validationActions: ["Deny"]
+EOF
+}
+
+converge_gc_proxy_policy() {
+  have k3s || return 0
+  cluster_answers || return 0
+  local out
+  # Read whole, then searched: grep -q in a pipe under pipefail can make the
+  # pipeline fail on a SIGPIPE of kubectl after a match.
+  out="$(kc api-resources --api-group=admissionregistration.k8s.io -o name 2>/dev/null || true)"
+  if ! grep -qx 'validatingadmissionpolicies.admissionregistration.k8s.io' <<<"$out"; then
+    warn "admission: this k3s does not serve ValidatingAdmissionPolicy — the garbage collector stays exposed to CVE-2026-126533."
+    return 0
+  fi
+  if ! out="$(gc_proxy_policy | kc apply -f - 2>&1)"; then
+    warn "admission: the policy against CVE-2026-126533 was not applied: $out"
+    return 0
+  fi
+  if grep -qE ' (created|configured)$' <<<"$out"; then
+    info "admission: proxy requests by the garbage collector are denied (CVE-2026-126533)."
+  fi
+  return 0
+}
+
 # --- DNS: a fallback for when the LAN's resolver stops answering ------------------
 # Everything the box does outside starts with a lookup on the LAN's DNS server,
 # the one DHCP hands out: the tunnel (frpc looks up proxy.box.diwy.ai at every
@@ -2915,6 +2989,7 @@ do_apply() {
     write_apply_json idle "already up to date (chart ${cur_chart:-?}, app ${cur_app:-?})"
     install_units
     converge_cluster_dns
+    converge_gc_proxy_policy
     self_update
     converge_backup
     reconcile_and_check_vllm_db 0
@@ -3049,6 +3124,7 @@ do_apply() {
   # May restart k3s once, on a box that did not have the setting: here, after
   # the release has rolled and been checked.
   converge_cluster_dns
+  converge_gc_proxy_policy
   # Before the staged package is retired: a hook may carry its own layer in it.
   run_update_hooks apply
   if [[ "$UPDATE_SOURCE" == "usb" ]]; then
@@ -4499,6 +4575,9 @@ case "$MODE" in
     # what turns "undetected until a customer complains" into "self-healed
     # within 24 hours". DEEP=0 — no nightly POST to the LLM.
     reconcile_and_check_vllm_db 0
+    # And for the admission policy against CVE-2026-126533: on a box that has
+    # the new updater, someone deleting it gets it back within the day.
+    converge_gc_proxy_policy
     # Same argument once more, for the layers installed on top of this one.
     run_update_hooks check
     ;;
@@ -4520,6 +4599,7 @@ case "$MODE" in
     install_units
     # The end of an install: the cluster is up, with whatever DNS k3s chose.
     converge_cluster_dns
+    converge_gc_proxy_policy
     ;;
   license)
     do_license "${2:-}" "${3:-}"

@@ -118,6 +118,11 @@ jobs:
       # heartbeat down while the network worked (gb10-f95fb1, 2026-12-02).
       - name: DNS fallback while the LAN's resolver is dead self-test
         run: ./tools/test-dns-fallback.sh
+      # CVE-2026-126533: a crafted ownerReference hands the garbage collector's
+      # token to a proxy. Every installed box runs an affected k3s, and nothing
+      # upgrades k3s on a box: the advisory's admission policy is the fix.
+      - name: Garbage collector proxy policy self-test
+        run: ./tools/test-gc-proxy-policy.sh
       # The trust bootstrap: the signing key is embedded and always present, no
       # root code runs on TLS alone, check never refreshes the updater, helm is pinned.
       - name: Trust bootstrap self-test
