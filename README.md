@@ -28,6 +28,7 @@ curl -fsSL https://get.suite366.ai/install.sh | sudo bash
 - [Parameters](#parameters-env-vars-or-interactive-prompts)
 - [Custom hostnames and TLS](#custom-hostnames-and-tls)
 - [Running without a GPU](#running-without-a-gpu-test--non-spark-hosts)
+- [Passbolt for the agents' browser](#passbolt-for-the-agents-browser)
 - [Measured GB10 realities](#measured-gb10-realities-read-before-tuning)
 - [Wiring the AI](#wiring-the-ai-automatic)
 - [Repository layout](#repository-layout)
@@ -49,6 +50,7 @@ curl -fsSL https://get.suite366.ai/install.sh | sudo bash
 | **Suite 366** (`drive` chart 0.7.1) | drive-app + Postgres (pgvector) + Redis + S3 object store (RustFS; MinIO on boxes installed before Oct 2026) + OnlyOffice + LiveKit/TURN, all in-cluster |
 | **Sandbox** (`sandbox` namespace) | code-exec stack (`sandbox-api` + on-demand `sandbox-runner` pods, PSS restricted), wired to drive-app via `SANDBOX_API_URL` and a shared `SANDBOX_API_KEY` |
 | **Workbench** (`workbench` namespace) | per-user persistent dev sandbox (terminal + opencode + Firefox desktop): one pod + one PVC + one NetworkPolicy per user, driven by `sandbox-api`; `/wb-desktop/` and `/dav/` routed to the ws port |
+| **Passbolt** (`suite366` namespace) | Passbolt CE + its MariaDB at `passbolt.<DOMAIN>`: the password manager the agents' browser signs in from, every organisation's default. Or yours (`PASSBOLT_MODE=external`), or none — see [Passbolt for the agents' browser](#passbolt-for-the-agents-browser) |
 | **TLS** | self-signed local CA (cert-manager) by default, or **your own certificates** (`TLS_MODE=provided`) |
 | **Backups** | nightly `restic` to an S3 destination, encrypted with a key held only on the box |
 | **DNS** | mDNS/Avahi by default (`*.suite366.local`, no client config), **your own DNS** (`HOST_MODE=dns`), or a public name through Scriptor's proxy *alongside* the LAN ones (`HOST_MODE=proxy`) |
@@ -104,6 +106,11 @@ The script is interactive (reads `/dev/tty`, so it works through
 | `TLS_MODE` | `local-ca` | `local-ca` (self-signed, cert-manager) or `provided` (you supply the certificates) |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | empty | `provided`: PEM pair covering all four names |
 | `TLS_CA_FILE` | empty | `provided`: the issuing CA, mounted into drive-app |
+| `PASSBOLT_MODE` | `bundled` | the Passbolt every organisation uses by default for the agents' browser: `bundled` (deployed on the box), `external` (yours, at `PASSBOLT_URL`) or `off`. Organisation administrators can pick another one, or none, in the app |
+| `PASSBOLT_HOST` | `passbolt.<DOMAIN>` | `bundled`: its one name. `passbolt.<LOCAL_DOMAIN>` in `HOST_MODE=proxy` (LAN only; no LAN domain = no bundled Passbolt) |
+| `PASSBOLT_URL` | empty | `external`: your Passbolt's address (`https://`, a sub-path is fine) |
+| `PASSBOLT_TLS_CERT_FILE` / `PASSBOLT_TLS_KEY_FILE` | empty | `bundled` + `TLS_MODE=provided`: a pair for `PASSBOLT_HOST`, when the shared pair does not cover it |
+| `PASSBOLT_SMTP_HOST`, `_PORT` (587), `_TLS` (`true`), `_USER`, `_PASSWORD`, `_FROM` | empty | `bundled`, optional: Passbolt's outgoing mail (invitations, recovery). Without it, `update.sh passbolt link <e-mail>` prints the links |
 | `ADMIN_EMAIL` | `admin@<DOMAIN>` | the appliance administrator: the only account allowed to register the first organisation (cf. § Licensing and several organisations) |
 | `APPLIANCE_CLAIM_LAN_ONLY` | empty | `1` (set by suite366-fleet): an **unclaimed** box — no `admin@<DOMAIN>` default, `ADMIN_EMAIL` may be empty, and the first administrator can only be created from the LAN (cf. § The public entrypoint) |
 | `LICENSE_KEY` | empty | optional instance licence (EdDSA JWT, scope `instance`): several organisations, seats pooled. A secret, kept across re-runs |
@@ -378,6 +385,52 @@ comes up wired to a `VLLM_BASE_URL` that has no backend: the app installs and
 runs, but local-AI calls fail until a real vLLM - or a CUSTOM provider in the
 admin UI - is pointed at it. This mode validates the k3s / chart / TLS / mDNS
 plumbing, not the AI path.
+
+## Passbolt for the agents' browser
+
+The agents' browser signs in to websites from a **Passbolt** vault: each person
+links their Passbolt account in Settings → Browser vault, shares a folder with
+their agent, and the agent signs in without ever reading the password (Suite
+366 documentation, chapter 37). Which Passbolt that is, is decided twice:
+
+1. **By the installer, for the whole box** (`PASSBOLT_MODE`):
+
+   | Mode | What happens |
+   |---|---|
+   | `bundled` (default) | Passbolt CE 5 and a dedicated MariaDB run next to the app, at `https://passbolt.<DOMAIN>` (chart ≥ 0.13.0, `passbolt.enabled`). Its certificate comes from the same CA as the other names (`local-ca`), from your pair (`provided`), or from the local CA on its LAN name (`proxy`). drive-app reaches it through the cluster, so it works on a box with no Internet |
+   | `external` | Nothing deployed: the app's default is your Passbolt at `PASSBOLT_URL` (CE 4 or 5 with JWT authentication enabled, reachable from the box) |
+   | `off` | No default: each organisation administrator enters an address, or the feature stays unused |
+
+   The chart turns that into `PASSBOLT_DEFAULT_URL` for drive-app.
+
+2. **By each organisation administrator, in the app** (Settings → Organisation
+   → Integrations → Passbolt): *the box's Passbolt* (the default, nothing to
+   enter), *our own Passbolt* (any `https://` address, checked before it is
+   saved), or *none* (the feature is off for that organisation). After a
+   switch, the members already linked to the previous address connect again.
+
+**First steps on the bundled Passbolt.** The install invites `ADMIN_EMAIL` (when
+there is one) as Passbolt's administrator. Passbolt sends invitations and recovery links by
+mail; with no `PASSBOLT_SMTP_HOST`, read them on the box instead:
+
+```bash
+sudo /opt/suite366/update.sh passbolt status                         # address, pod, users
+sudo /opt/suite366/update.sh passbolt link admin@example.com --admin # the administrator's set-up link
+sudo /opt/suite366/update.sh passbolt link camille@example.com       # invites a person, or prints their pending / recovery link
+```
+
+The link opens Passbolt's set-up in a browser with the Passbolt extension.
+Each link is personal and single-use: hand it to its owner, never post it.
+
+**Backups.** The bundled Passbolt's database and its server keys are in the
+nightly backup (tag `passbolt`); restoring them is a manual step —
+[docs/restore.md](docs/restore.md) §7.
+
+**Boxes installed before chart 0.13.0** keep running without a bundled
+Passbolt: their `values.yaml` has no `passbolt:` block, and an update does not
+add one (it needs a name in mDNS / CoreDNS and a certificate, which only the
+installer sets up today). Their organisation administrators can still enter
+their own Passbolt's address in the app.
 
 ## Choosing a model
 
@@ -976,6 +1029,7 @@ applied with `restic forget --prune` at the end of every run.
 |---|---|---|
 | `postgres` | `pg_dump -Fc` streamed into restic | a *logical* dump, so it restores into a fresh Postgres whose password differs — the normal case after a reinstall |
 | `minio` | the object-store PVC directory, **`.minio.sys` / `.rustfs.sys` excluded** | the object directories are self-contained; the system directory is the install's own IAM and disk identity, and restoring one install's over another's root credentials locks you out of the data you just restored |
+| `passbolt` | `mariadb-dump` of the bundled Passbolt, and its keys PVC directory | only when the bundled Passbolt is deployed. The dump carries every secret (encrypted for its readers), the keys directory the server's identity; a truncated dump makes the run `partial`. Restored by hand: [docs/restore.md](docs/restore.md) §7 |
 | `config` | `/opt/suite366` minus `models/` | `values.yaml`, `llm/.env`, `update.env`, the local CA. The 33+ GiB of model weights re-download |
 | `secrets` | `secret-<app>` and the cert-manager CA secret | see below — this is what decides whether a restore works at all |
 
