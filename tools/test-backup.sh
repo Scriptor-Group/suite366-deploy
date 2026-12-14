@@ -21,6 +21,9 @@
 #     truncated dump in a valid snapshot is the worst possible outcome: it
 #     looks like a backup until someone restores it);
 #   • the secrets snapshot exists at all — it is what carries AUTH_SECRET;
+#   • the bundled Passbolt, when deployed, adds its database dump and its keys
+#     directory, a truncated dump fails the run, and a box without one is not
+#     reported as failing;
 #   • credentials embedded in a repository URL never reach state.json;
 #   • restore refuses to extract into a directory that is not empty;
 #   • two runs cannot overlap;
@@ -65,6 +68,9 @@ MINIO_DATA="$WORK/minio"; mkdir -p "$MINIO_DATA/.minio.sys" "$MINIO_DATA/.rustfs
 echo object > "$MINIO_DATA/suite-366/file.bin"
 echo iam    > "$MINIO_DATA/.minio.sys/iam.json"
 echo iam    > "$MINIO_DATA/.rustfs.sys/format.json"
+# The bundled Passbolt's keys volume. Only "deployed" while $WORK/passbolt exists.
+PB_KEYS="$WORK/passbolt-keys"; mkdir -p "$PB_KEYS/gpg" "$PB_KEYS/jwt"
+echo key > "$PB_KEYS/gpg/serverkey_private.asc"
 
 # restic: records every invocation, and answers the few queries backup.sh makes.
 # $WORK/no-repo and $WORK/pg-fails switch the two failure modes under test.
@@ -130,20 +136,34 @@ case "\$args" in
   *"get deploy -o name"*)
     printf '%s\\n' deployment.apps/drive-app deployment.apps/drive-postgres \\
                     deployment.apps/drive-minio deployment.apps/drive-redis \\
-                    deployment.apps/drive-onlyoffice ;;
+                    deployment.apps/drive-onlyoffice
+    [[ -f "$WORK/passbolt" ]] && printf '%s\\n' deployment.apps/drive-passbolt \\
+                    deployment.apps/drive-passbolt-mariadb
+    exit 0 ;;
   *scale*|*"rollout status"*) exit 0 ;;
   *"patch secret"*) exit 0 ;;
   *"command -v pg_restore"*) [[ -f "$WORK/no-pgrestore" ]] && exit 1; exit 0 ;;
   *preflight.dump*) cat >/dev/null 2>&1 || true; [[ -f "$WORK/bad-dump" ]] && exit 1; exit 0 ;;
   *pg_restore*)     cat >/dev/null 2>&1 || true; exit 0 ;;
   *information_schema.tables*) cat "$WORK/pg-tables" 2>/dev/null || echo 0 ;;
-  *"get pvc -o name"*)     echo "persistentvolumeclaim/drive-minio-pvc" ;;
+  *"get pvc -o name"*)
+    echo "persistentvolumeclaim/drive-minio-pvc"
+    [[ -f "$WORK/passbolt" && ! -f "$WORK/passbolt-nokeys" ]] \\
+      && echo "persistentvolumeclaim/drive-passbolt-keys"
+    exit 0 ;;
   *"get pvc drive-minio-pvc -o jsonpath"*) echo "pvc-abc123" ;;
+  *"get pvc drive-passbolt-keys -o jsonpath"*) echo "pvc-pb0001" ;;
   *"get pv pvc-abc123 -o jsonpath={.spec.local.path}"*) echo "$MINIO_DATA" ;;
+  *"get pv pvc-pb0001 -o jsonpath={.spec.local.path}"*) echo "$PB_KEYS" ;;
   *"get pv "*)             echo "" ;;
   *"get secret -o name"*)  echo "secret/secret-drive-app" ;;
   *"get secret secret-drive-app -o yaml"*) echo "apiVersion: v1"; echo "kind: Secret" ;;
   *"cert-manager get secret suite366-local-ca"*) exit 1 ;;
+  *mariadb-dump*)
+    # The Passbolt dump: mariadb-dump's own last line is the proof it finished.
+    printf -- '-- MariaDB dump\\nINSERT INTO users VALUES (1);\\n'
+    [[ -f "$WORK/pb-fails" ]] && exit 1
+    printf -- '-- Dump completed on 2026-12-14 02:40:12\\n'; exit 0 ;;
   *exec*)
     # The dump itself. With \$WORK/pg-fails present it writes a few bytes and
     # THEN fails, which is precisely the truncated-dump case.
@@ -255,6 +275,7 @@ for secret in repo.pass backup.env .key-reveal; do
   absent "  …so $secret is not in the snapshot" "$BACKUP_DIR/$secret " "$log"
 done
 contains "secrets snapshot carries the app secret" "--stdin-filename app-secret.yaml" "$log"
+absent   "no Passbolt deployed: no Passbolt snapshot"  "--tag passbolt" "$log"
 contains "retention applied"                      "--keep-daily 7" "$log"
 contains "retention applied (weekly)"             "--keep-weekly 4" "$log"
 contains "prune runs with forget"                 "--prune" "$log"
@@ -281,6 +302,39 @@ check "last_run.status is 'success'" "$(field status)" "success"
 contains "the retry is visible in the log" "attempt 1/3 failed" "$(out)"
 contains "the second dump is stored" "--stdin-filename postgres.dump" "$(cat "$RLOG")"
 check "the staged dump is removed after the upload" "$(ls "$PRIV"/*.partial 2>/dev/null | wc -l)" "0"
+
+echo "== the bundled Passbolt =="
+touch "$WORK/passbolt"; : > "$RLOG"
+bk run; rc=$?
+check "a box with Passbolt backs up cleanly" "$rc" "0"
+check "last_run.status is 'success'" "$(field status)" "success"
+log="$(cat "$RLOG")"
+contains "the Passbolt database arrives as a stdin snapshot" "--stdin-filename passbolt.sql --tag suite366 --tag passbolt" "$log"
+contains "the Passbolt keys directory is backed up"          "backup $PB_KEYS --tag suite366 --tag passbolt" "$log"
+contains "the dump is taken in the MariaDB pod"              "exec deploy/drive-passbolt-mariadb" "$(cat "$KLOG")"
+contains "the password is read inside the pod, never on kubectl's argv" 'MYSQL_PWD="$MARIADB_PASSWORD"' "$(cat "$KLOG")"
+# The secrets snapshot stays the last one of a run, as before Passbolt existed.
+pb_line="$(grep -n -- '--tag passbolt' "$RLOG" | tail -1 | cut -d: -f1)"
+sec_line="$(grep -n -- 'app-secret.yaml' "$RLOG" | tail -1 | cut -d: -f1)"
+if [[ -n "$pb_line" && -n "$sec_line" ]] && (( pb_line < sec_line )); then
+  ok "Passbolt is saved before the secrets"
+else
+  ko "Passbolt is saved before the secrets" "passbolt line $pb_line, secrets line $sec_line"
+fi
+touch "$WORK/pb-fails"; : > "$RLOG"
+bk run; rc=$?
+check "a truncated Passbolt dump fails the run" "$rc" "1"
+check "last_run.status is 'partial'" "$(field status)" "partial"
+contains "the failing component is named" "passbolt" "$(field error)"
+absent   "no truncated Passbolt dump reaches restic" "--stdin-filename passbolt.sql" "$(cat "$RLOG")"
+contains "…the keys are still saved"                  "backup $PB_KEYS" "$(cat "$RLOG")"
+check "the partial Passbolt dump is not left behind" "$(ls "$PRIV"/*.partial 2>/dev/null | wc -l)" "0"
+rm -f "$WORK/pb-fails"
+touch "$WORK/passbolt-nokeys"; : > "$RLOG"
+bk run; rc=$?
+check "Passbolt without its keys volume fails the run" "$rc" "1"
+contains "…and says the server key is not saved" "server key is NOT backed up" "$(out)"
+rm -f "$WORK/passbolt" "$WORK/passbolt-nokeys"
 
 echo "== an uninitialised repository is initialised =="
 touch "$WORK/no-repo"; : > "$RLOG"
@@ -388,6 +442,7 @@ check "--in-place and --target are mutually exclusive" "$?" "1"
 bk restore --in-place --dry-run
 check "--dry-run exits 0" "$?" "0"
 contains "--dry-run names what would be replaced" "will be REPLACED" "$(out)"
+contains "--dry-run says the Passbolt is restored by hand" "the bundled Passbolt (restored by hand" "$(out)"
 contains "--dry-run says nothing changed" "Nothing has been changed" "$(out)"
 absent  "--dry-run patches no secret" "patch secret" "$(cat "$KLOG")"
 absent  "--dry-run scales nothing down" "--replicas=0" "$(cat "$KLOG")"

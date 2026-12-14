@@ -31,6 +31,10 @@
 #   config    $DATA_DIR minus models/ (33+ GiB, re-downloadable), cache/ (JIT
 #             caches) and ANY file over 32 MiB — values.yaml, llm/.env,
 #             update.env, the local CA. See backup_config for the size cap.
+#   passbolt  only when the bundled Passbolt is deployed (chart >= 0.13.0):
+#             mariadb-dump of its database (every secret, encrypted for its
+#             readers) and the keys PVC directory (the server's OpenPGP and JWT
+#             keys). Not restored by --in-place: see docs/restore.md.
 #   secrets   `secret-<app>` and the cert-manager CA secret, as YAML.
 #             See below: this is the part that decides whether a restore works.
 #   NOT       redis (sessions/queues), the OnlyOffice PVC (cache), workbench
@@ -252,6 +256,10 @@ BACKUP_SCHEDULE="${BACKUP_SCHEDULE:-02:40}"
 # does not silently break the backup), overridable when discovery guesses wrong.
 PG_DEPLOY="${PG_DEPLOY:-}"
 MINIO_PVC="${MINIO_PVC:-}"
+# The bundled Passbolt (chart >= 0.13.0, passbolt.enabled). Absent on most
+# boxes, and that is not a failure: see backup_passbolt.
+PASSBOLT_DB_DEPLOY="${PASSBOLT_DB_DEPLOY:-}"
+PASSBOLT_KEYS_PVC="${PASSBOLT_KEYS_PVC:-}"
 
 # Key rotation state, same discipline as backup.env: a file only this agent
 # writes, in the private directory, read back key by key against an allow-list.
@@ -591,6 +599,18 @@ discover_minio_pvc() {
     | sed -n 's|^persistentvolumeclaim/||p' | grep -- '-minio-pvc$' | head -1
 }
 
+discover_passbolt_db() {
+  [[ -n "$PASSBOLT_DB_DEPLOY" ]] && { printf '%s' "$PASSBOLT_DB_DEPLOY"; return 0; }
+  kc -n "$NAMESPACE" get deploy -o name 2>/dev/null \
+    | sed -n 's|^deployment.apps/||p' | grep -- '-passbolt-mariadb$' | head -1 || true
+}
+
+discover_passbolt_keys_pvc() {
+  [[ -n "$PASSBOLT_KEYS_PVC" ]] && { printf '%s' "$PASSBOLT_KEYS_PVC"; return 0; }
+  kc -n "$NAMESPACE" get pvc -o name 2>/dev/null \
+    | sed -n 's|^persistentvolumeclaim/||p' | grep -- '-passbolt-keys$' | head -1 || true
+}
+
 # local-path publishes a `local` volume; older provisioners used hostPath.
 # Try both rather than assume.
 pvc_host_path() { # pvc_host_path PVC_NAME
@@ -665,6 +685,61 @@ backup_minio() {
   res backup "$path" \
     --exclude "$path/.minio.sys" --exclude "$path/.rustfs.sys" \
     --tag suite366 --tag minio || return 1
+}
+
+# The bundled Passbolt: its MariaDB (users, their public keys, every secret
+# ENCRYPTED for its readers — the server never holds a readable password) and
+# the keys volume (the server's OpenPGP key and the JWT key pair). The dump alone
+# keeps every secret; the keys volume keeps the server's identity, without which
+# each browser extension and the agent browser see a new server key and refuse
+# to sign in until someone accepts it.
+#
+# No Passbolt deployment = nothing to do, not a failure: the box was installed
+# without one (PASSBOLT_MODE=external or off) or predates chart 0.13.0.
+# Same discipline as postgres: dump to a file first, keep it only when the
+# dump's own trailer is there (mariadb-dump writes "-- Dump completed" last),
+# never a truncated file in a valid snapshot.
+dump_passbolt_db() { # dump_passbolt_db DEPLOY FILE -> 0 when FILE holds a complete dump
+  local deploy="$1" out="$2" try
+  for try in 1 2 3; do
+    if ( umask 077; kc -n "$NAMESPACE" exec "deploy/$deploy" -- \
+           sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb-dump --single-transaction --quick -u "$MARIADB_USER" "$MARIADB_DATABASE"' \
+           > "$out" ) && [[ "$(tail -n 1 "$out" 2>/dev/null)" == "-- Dump completed"* ]]
+    then
+      return 0
+    fi
+    warn "mariadb-dump (Passbolt) attempt $try/3 failed."
+    [[ $try -lt 3 ]] && sleep "${PG_DUMP_RETRY_DELAY:-5}"
+  done
+  rm -f "$out"
+  return 1
+}
+
+backup_passbolt() {
+  local deploy pvc path dump="$PRIVATE_DIR/passbolt.sql.partial" rc=0
+  deploy="$(discover_passbolt_db)"
+  [[ -n "$deploy" ]] || return 0
+  info "passbolt: mariadb-dump from deploy/$deploy"
+  if dump_passbolt_db "$deploy" "$dump"; then
+    res backup --stdin --stdin-filename passbolt.sql --tag suite366 --tag passbolt < "$dump" \
+      || { warn "restic refused the Passbolt dump."; rc=1; }
+  else
+    warn "mariadb-dump failed — refusing to count a truncated Passbolt dump as a backup."
+    rc=1
+  fi
+  rm -f "$dump"
+  pvc="$(discover_passbolt_keys_pvc)"
+  if [[ -z "$pvc" ]]; then
+    warn "no *-passbolt-keys PVC in ns/$NAMESPACE — the Passbolt server key is NOT backed up."
+    return 1
+  fi
+  if ! path="$(pvc_host_path "$pvc")" || [[ ! -d "$path" ]]; then
+    warn "could not find the directory of $pvc on this node — the Passbolt server key is NOT backed up."
+    return 1
+  fi
+  info "passbolt: server keys in $path"
+  res backup "$path" --tag suite366 --tag passbolt || rc=1
+  return "$rc"
 }
 
 backup_config() {
@@ -884,6 +959,7 @@ run_components() {
   RUN_FAILED=()
   backup_postgres || RUN_FAILED+=("postgres")
   backup_minio    || RUN_FAILED+=("minio")
+  backup_passbolt || RUN_FAILED+=("passbolt")
   backup_config   || RUN_FAILED+=("config")
   backup_secrets  || RUN_FAILED+=("secrets")
   do_prune_inner  || RUN_FAILED+=("prune")
@@ -970,6 +1046,8 @@ $(printf "${c_b}Extracted. Nothing on this appliance has been modified.${c_0}")
     4. restore values.yaml / llm/.env / the CA secret, then restart the app;
     5. verify POSITIVELY: open a document AND make one LLM call with a stored
        provider key. A box that merely boots proves nothing about step 1.
+    6. bundled Passbolt, if the box had one: passbolt.sql back into its MariaDB
+       and the keys directory into its PVC, Passbolt stopped (docs/restore.md).
 EOF
 }
 
@@ -1028,7 +1106,7 @@ do_restore_in_place() { # do_restore_in_place SNAP ASSUME_YES FORCE DRY
     | sed -n 's|^secret/||p' | grep '^secret-' | head -1)"
   [[ -n "$app_secret" ]] || die "no secret-* in ns/$NAMESPACE — refusing: AUTH_SECRET could not be patched."
   app_deploy="$(kc -n "$NAMESPACE" get deploy -o name 2>/dev/null \
-    | sed -n 's|^deployment.apps/||p' | grep -v -- '-postgres$\|-minio$\|-redis$\|-onlyoffice$\|-livekit$' | head -1)"
+    | sed -n 's|^deployment.apps/||p' | grep -v -- '-postgres$\|-minio$\|-redis$\|-onlyoffice$\|-livekit$\|-passbolt$\|-passbolt-mariadb$' | head -1)"
   minio_deploy="$(kc -n "$NAMESPACE" get deploy -o name 2>/dev/null \
     | sed -n 's|^deployment.apps/||p' | grep -- '-minio$' | head -1)"
 
@@ -1053,7 +1131,8 @@ $(printf "${c_r}─────────────────────�
   will be STOPPED during the restore:
     ${app_deploy:-<no app deployment found>}${minio_deploy:+, $minio_deploy}
 
-  NOT touched: values.yaml, the local CA, models/, this repository's key.
+  NOT touched: values.yaml, the local CA, models/, this repository's key,
+  the bundled Passbolt (restored by hand: docs/restore.md, "Passbolt").
   A pre-restore snapshot of the CURRENT database and secrets is taken first.
 
 EOF

@@ -35,12 +35,14 @@ stored key — which is why it is the last step of every procedure below.
 
 ## 1. What is in a snapshot, and what is not
 
-Each nightly run writes up to five snapshots, tagged `suite366`:
+Each nightly run writes up to seven snapshots, tagged `suite366`:
 
 | Tag | Content | Notes |
 |---|---|---|
 | `postgres` | `pg_dump -Fc` of the whole database | logical, so it restores into a fresh Postgres with a different password |
 | `minio` | the MinIO PVC directory (MinIO, or RustFS on boxes installed since Oct 2026) | **`.minio.sys` / `.rustfs.sys` excluded** — see §4 |
+| `passbolt` | `passbolt.sql`: `mariadb-dump` of the bundled Passbolt's database | only on a box installed with the bundled Passbolt (`PASSBOLT_MODE=bundled`, chart ≥ 0.13.0). Every secret in it is encrypted for its readers — see §7 |
+| `passbolt` | the `drive-passbolt-keys` PVC directory (`gpg/`, `jwt/`) | the Passbolt server's OpenPGP and JWT keys |
 | `config` | `/opt/suite366` minus `models/`, `bin/`, `backup/` and `backup-private/` (the key, the credentials, the restic cache) | `values.yaml`, `llm/.env`, `update.env`, the local CA cert |
 | `secrets` | `secret-<app>` as YAML | **this is what carries `AUTH_SECRET`** |
 | `secrets` | `cert-manager/suite366-local-ca` as YAML | the local CA's *private key* |
@@ -143,6 +145,7 @@ Not restored on purpose, and why:
 | `MINIO_*` credentials | same, and `.minio.sys` / `.rustfs.sys` on disk already matches the fresh ones |
 | `values.yaml` | a rebuilt box may legitimately have different hostnames (`HOST_MODE`, TLS). Extracted for reference; copy back by hand if you want it |
 | the local CA | restoring it keeps every already-trusted client working, but conflicts with certificates the fresh install has already issued. Deliberate choice — see §6 |
+| the bundled Passbolt | not automated yet: restored by hand, Passbolt stopped — see §7 |
 
 ---
 
@@ -167,7 +170,7 @@ Not restored on purpose, and why:
    sudo /opt/suite366/backup.sh test        # proves the key and the destination
    sudo /opt/suite366/backup.sh restore --in-place
    ```
-4. Verify as in §7.
+4. Restore the bundled Passbolt if the old box had one (§7), then verify as in §8.
 
 ⚠️ Until step 3 succeeds, **do not let the new box run a backup**: a fresh
 install generates a *new* repository key, and initialising a second repository
@@ -195,7 +198,68 @@ same hostnames — a certificate under the old CA for a new hostname helps nobod
 
 ---
 
-## 7. Verification — positive, not "it boots"
+## 7. The bundled Passbolt (by hand)
+
+Only for a box installed with the bundled Passbolt (`passbolt.<domain>`, the
+default since chart 0.13.0). `restore --in-place` does not touch it yet.
+
+What the two `passbolt` snapshots carry, and what each one is for:
+
+- `passbolt.sql` — users, groups, their **public** keys and every secret,
+  each encrypted for the people who can read it. The server never holds a
+  readable password: this dump alone keeps every secret, and the users decrypt
+  them with their own key, as before.
+- the keys directory — the server's OpenPGP key and its JWT key pair. Without
+  them the restored Passbolt starts with a **new** server key: each browser
+  extension, and the agent browser's connection (Settings → Browser vault),
+  refuses to sign in until someone accepts the new key.
+
+```bash
+NS=suite366
+sudo /opt/suite366/backup.sh snapshots | grep passbolt    # two per night: sql + keys
+sudo /opt/suite366/backup.sh restore --snapshot <sql-id>  --target /var/tmp/pb-sql
+sudo /opt/suite366/backup.sh restore --snapshot <keys-id> --target /var/tmp/pb-keys
+
+# 1. stop Passbolt; its MariaDB keeps running
+sudo k3s kubectl -n $NS scale deploy/drive-passbolt --replicas=0
+
+# 2. the database: the dump drops and recreates every table
+sudo k3s kubectl -n $NS exec -i deploy/drive-passbolt-mariadb -- \
+     sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb -u "$MARIADB_USER" "$MARIADB_DATABASE"' \
+     < /var/tmp/pb-sql/passbolt.sql
+
+# 3. the server keys, into the fresh install's keys volume (owner 33 = www-data)
+pv=$(sudo k3s kubectl -n $NS get pvc drive-passbolt-keys -o jsonpath='{.spec.volumeName}')
+dir=$(sudo k3s kubectl get pv "$pv" -o jsonpath='{.spec.local.path}{.spec.hostPath.path}')
+src=$(dirname "$(find /var/tmp/pb-keys -type d -name gpg | head -1)")
+sudo rsync -a --delete "$src/gpg/" "$dir/gpg/"
+sudo rsync -a --delete "$src/jwt/" "$dir/jwt/"
+sudo chown -R 33:33 "$dir/gpg" "$dir/jwt"
+
+# 4. start it again
+sudo k3s kubectl -n $NS scale deploy/drive-passbolt --replicas=1
+sudo k3s kubectl -n $NS rollout status deploy/drive-passbolt --timeout=300s
+sudo /opt/suite366/update.sh passbolt status
+```
+
+The dump replaces the administrator the fresh install had invited: the old
+box's accounts and secrets are back. Then:
+
+- **Same address as before** (`passbolt.<domain>` unchanged): nothing else to
+  do; every extension signs in as before.
+- **New address**: the extensions are tied to the old one. Each person
+  recovers their account on the new address, with their recovery kit, from the
+  link `sudo /opt/suite366/update.sh passbolt link <their mail>` prints (or by
+  mail if the box has SMTP). The organisations' address in Suite 366 follows
+  the box (`PASSBOLT_DEFAULT_URL`), unless one had set its own.
+
+Delete the extracted directories when you are done:
+`sudo rm -rf /var/tmp/pb-sql /var/tmp/pb-keys` (the keys directory holds the
+server's private key in clear).
+
+---
+
+## 8. Verification — positive, not "it boots"
 
 A restored appliance that boots, serves a login page and accepts a password
 proves nothing about the part that fails silently. Do all three:
@@ -213,7 +277,7 @@ proves nothing about the part that fails silently. Do all three:
 
 ---
 
-## 8. Going back
+## 9. Going back
 
 The in-place restore stores what was there before, tagged `pre-restore`:
 
@@ -227,7 +291,7 @@ then reverse §4 by hand: patch the secret from
 
 ---
 
-## 9. Failure modes and what they look like
+## 10. Failure modes and what they look like
 
 | Symptom | Cause | Action |
 |---|---|---|
@@ -236,4 +300,5 @@ then reverse §4 by hand: patch the secret from
 | App up, provider keys "invalid" | `AUTH_SECRET` not carried over | restore the secret from the snapshot and restart the app; the data is fine, the key is wrong |
 | Login works, then immediate logout | `AUTH_URL`/`APP_URL` do not match the hostname the browser used | fix `values.yaml`, not the backup |
 | `restic` locks the repository | a run was killed | `restic unlock` with the same env, then retry |
+| Passbolt extensions warn that the server key changed | the keys directory was not restored (or restored without owner 33) | redo §7 step 3 with Passbolt stopped |
 | Nightly job reports `partial` | one component failed — read `error` in `state.json` | a partial run is **not** a backup: fix it before relying on it |
