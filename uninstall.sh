@@ -96,6 +96,9 @@ LOCAL_OFFICE_HOST="${LOCAL_OFFICE_HOST:-}"
 LOCAL_LIVEKIT_HOST="${LOCAL_LIVEKIT_HOST:-}"
 LOCAL_TURN_HOST="${LOCAL_TURN_HOST:-}"
 LOCAL_DOMAIN="${LOCAL_DOMAIN:-}"
+# The bundled Passbolt's one name (lib/passbolt.sh); empty when it was not
+# deployed, or on a box installed before it existed.
+PASSBOLT_HOST="${PASSBOLT_HOST:-}"
 MODELS_DIR="${MODELS_DIR:-$DATA_DIR/models}"
 SUITE_IFACE="${SUITE_IFACE:-suite0}"
 KUBECONFIG_PATH="${KUBECONFIG_PATH:-/etc/rancher/k3s/k3s.yaml}"
@@ -328,7 +331,7 @@ revert_coredns() {
   [[ -n "$nh" ]] || return 0
   local names=("$APP_HOST" "$OFFICE_HOST" "$LIVEKIT_HOST" "$TURN_HOST" "$DOMAIN"
                "$LOCAL_APP_HOST" "$LOCAL_OFFICE_HOST" "$LOCAL_LIVEKIT_HOST"
-               "$LOCAL_TURN_HOST" "$LOCAL_DOMAIN")
+               "$LOCAL_TURN_HOST" "$LOCAL_DOMAIN" "$PASSBOLT_HOST")
   new_nh="$nh"
   for n in "${names[@]}"; do
     # An empty name would match the awk field of every blank line and wipe the

@@ -123,6 +123,27 @@ TURN_TLS_SECRET="${TURN_TLS_SECRET:-drive-turn-tls}"
 LOCAL_APP_TLS_SECRET="${LOCAL_APP_TLS_SECRET:-drive-local-tls}"
 LOCAL_OFFICE_TLS_SECRET="${LOCAL_OFFICE_TLS_SECRET:-drive-onlyoffice-local-tls}"
 LOCAL_LIVEKIT_TLS_SECRET="${LOCAL_LIVEKIT_TLS_SECRET:-drive-livekit-local-tls}"
+# --- Passbolt (password manager of the agents' browser) ---------------------
+# The Passbolt every organisation gets by default — see lib/passbolt.sh.
+#   bundled (default) : deployed next to the app at PASSBOLT_HOST (default
+#                       passbolt.<DOMAIN>; passbolt.<LOCAL_DOMAIN> in proxy mode)
+#   external          : the customer's own, at PASSBOLT_URL; nothing deployed
+#   off               : none by default (organisations may still give theirs)
+PASSBOLT_MODE="${PASSBOLT_MODE:-bundled}"
+PASSBOLT_URL="${PASSBOLT_URL:-}"
+PASSBOLT_HOST="${PASSBOLT_HOST:-}"
+# TLS_MODE=provided: falls back to TLS_CERT_FILE/TLS_KEY_FILE like the others.
+PASSBOLT_TLS_CERT_FILE="${PASSBOLT_TLS_CERT_FILE:-}"
+PASSBOLT_TLS_KEY_FILE="${PASSBOLT_TLS_KEY_FILE:-}"
+PASSBOLT_TLS_SECRET="${PASSBOLT_TLS_SECRET:-drive-passbolt-tls}"
+# Outgoing mail of the bundled Passbolt (invitations, set-up links). Optional:
+# without it, `update.sh passbolt link <e-mail>` prints the links.
+PASSBOLT_SMTP_HOST="${PASSBOLT_SMTP_HOST:-}"
+PASSBOLT_SMTP_PORT="${PASSBOLT_SMTP_PORT:-587}"
+PASSBOLT_SMTP_TLS="${PASSBOLT_SMTP_TLS:-true}"
+PASSBOLT_SMTP_USER="${PASSBOLT_SMTP_USER:-}"
+PASSBOLT_SMTP_PASSWORD="${PASSBOLT_SMTP_PASSWORD:-}"
+PASSBOLT_SMTP_FROM="${PASSBOLT_SMTP_FROM:-}"
 # Filled by check_dns_records() (HOST_MODE=dns): names that do not resolve to
 # this host yet. Surfaced again by the final summary so it cannot be missed.
 DNS_TODO=()
@@ -133,7 +154,9 @@ CHART_REF="${CHART_REF:-oci://ghcr.io/scriptor-group/chart/drive}"
 # 0.10.0 : onlyoffice/livekit ingress `extraHosts` (un 2e nom + son propre
 #          Secret TLS sur le meme Ingress), requis par HOST_MODE=proxy qui
 #          garde les noms du LAN a cote des noms publics.
-CHART_VERSION="${CHART_VERSION:-0.12.1}"
+# 0.13.0 : composant `passbolt` (Passbolt CE + MariaDB, PASSBOLT_DEFAULT_URL),
+#          requis par le bloc `passbolt:` de values.yaml.
+CHART_VERSION="${CHART_VERSION:-0.13.0}"
 # Channel manifest polled daily by the update timer (see setup_update_timer).
 # Publishing a new chart_version/vllm_image here rolls the fleet forward;
 # appliances NOTIFY only (no auto-apply). Override to pin a box to a private

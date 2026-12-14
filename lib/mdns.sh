@@ -45,7 +45,11 @@ setup_mdns() {
     disable_mdns
     return 0
   fi
-  log "mDNS (Avahi) — $shown + 3 more"
+  # The bundled Passbolt's one name, LAN-side in both modes (lib/passbolt.sh).
+  local pb more=3
+  pb="$(passbolt_names)"
+  if [[ -n "$pb" ]]; then names="$names $pb"; more=4; fi
+  log "mDNS (Avahi) — $shown + $more more"
   if ! have avahi-daemon; then
     apt-get update -y || warn "apt-get update failed (stale cache?) — install may fail."
     apt-get install -y avahi-daemon avahi-utils \

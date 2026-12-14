@@ -509,3 +509,57 @@ browser:
     allowHosts: ""
     intranetCidrs: []
     denyCidrs: ""
+
+# Passbolt, the password manager of the agents' browser (suite-366
+# documentation/37 § « Connexion assistée et Passbolt », chart drive >= 0.13.0).
+# PASSBOLT_MODE (lib/passbolt.sh) decides the first two keys:
+#   bundled  : enabled, Passbolt CE + its own MariaDB in this release, the
+#              DEFAULT Passbolt of every organisation (the chart sets
+#              PASSBOLT_DEFAULT_URL on drive-app to https://<ingress.host>);
+#   external : externalUrl, the customer's own Passbolt, nothing deployed;
+#   off      : neither — no default, organisations may still give their own.
+# An organisation administrator can always pick another Passbolt, or none, in
+# the app (Settings > Organisation > Integrations).
+#
+# ONE name: Passbolt's APP_FULL_BASE_URL is the domain of the JWT challenge
+# drive-app answers and of the members' browser extension. Proxy mode puts it
+# on the LAN name (the public certificates belong to the Scriptor proxy).
+# drive-app reaches it through the CoreDNS override like every other name of
+# the box, and trusts its certificate through customCA.
+#
+# What lives here MUST be in the backups: the MariaDB (every vault) and the
+# keys PVC (the server key drive-app pins at each member's link).
+passbolt:
+  enabled: @PASSBOLT_ENABLED@
+  externalUrl: "@PASSBOLT_EXTERNAL_URL@"
+  # Pinned like every image on the box (offline restarts); pre-pulled by
+  # prepull_images through the Deployments.
+  image: @PASSBOLT_IMAGE@
+  ingress:
+    enabled: true
+    className: traefik
+    host: "@PASSBOLT_HOST@"
+    # Empty in TLS_MODE=provided/pushed: the Secret below is written by
+    # install.sh (provided) or requested from the local CA (pushed, LAN name).
+    clusterIssuer: "@PASSBOLT_CLUSTER_ISSUER@"
+    tlsSecretName: @PASSBOLT_TLS_SECRET@
+  # The appliance administrator becomes Passbolt's first administrator (a
+  # hook Job, idempotent). Empty on an unclaimed fleet box: register one later
+  # with `update.sh passbolt link <e-mail> --admin`.
+  admin:
+    email: "@ADMIN_EMAIL@"
+  # Optional. Without a host the mails stay queued in Passbolt, and
+  # `update.sh passbolt link <e-mail>` prints the set-up or recovery link.
+  email:
+    host: "@PASSBOLT_SMTP_HOST@"
+    port: @PASSBOLT_SMTP_PORT@
+    tls: @PASSBOLT_SMTP_TLS@
+    username: "@PASSBOLT_SMTP_USER@"
+    password: "@PASSBOLT_SMTP_PASSWORD@"
+    from: "@PASSBOLT_SMTP_FROM@"
+  persistence:
+    storageClass: local-path
+  mariadb:
+    image: @PASSBOLT_MARIADB_IMAGE@
+    persistence:
+      storageClass: local-path

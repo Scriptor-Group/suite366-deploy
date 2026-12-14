@@ -142,9 +142,21 @@ trap 'rm -f "$rendered" "$helm_out" "$helm_err"' EXIT
 # was wrong with the chart. Same for the proxy-mode variants: the `#@proxy`
 # lines go (they duplicate keys their `#@!proxy` twins hold), the others keep
 # their value, and APPLIANCE_ORIGINS (`#@origins`) carries a token too.
+# The `passbolt:` block renders bundled, so its two images are exported; their
+# pins are read from lib/passbolt.sh, the one place they are written.
+pb_image="$(sed -n 's/^PASSBOLT_IMAGE="\${PASSBOLT_IMAGE:-\(.*\)}"$/\1/p' "$REPO_ROOT/lib/passbolt.sh")"
+pb_mariadb="$(sed -n 's/^PASSBOLT_MARIADB_IMAGE="\${PASSBOLT_MARIADB_IMAGE:-\(.*\)}"$/\1/p' "$REPO_ROOT/lib/passbolt.sh")"
+[[ -n "$pb_image" && -n "$pb_mariadb" ]] || die "could not read the Passbolt image pins from lib/passbolt.sh."
 sed -e '/#@local$/d' \
     -e '/#@proxy$/d' \
     -e '/#@origins$/d' \
+    -e "s|@PASSBOLT_ENABLED@|true|g" -e "s|@PASSBOLT_EXTERNAL_URL@||g" \
+    -e "s|@PASSBOLT_HOST@|passbolt.suite366.local|g" \
+    -e "s|@PASSBOLT_CLUSTER_ISSUER@|suite366-local-ca|g" \
+    -e "s|@PASSBOLT_TLS_SECRET@|drive-passbolt-tls|g" \
+    -e "s|@PASSBOLT_IMAGE@|$pb_image|g" -e "s|@PASSBOLT_MARIADB_IMAGE@|$pb_mariadb|g" \
+    -e "s|@PASSBOLT_SMTP_PORT@|587|g" -e "s|@PASSBOLT_SMTP_TLS@|true|g" \
+    -e "s|@PASSBOLT_SMTP_[A-Z]*@||g" -e "s|@ADMIN_EMAIL@|admin@suite366.local|g" \
     -e "s|@DOMAIN@|suite366.local|g" \
     -e "s|@APP_HOST@|drive.suite366.local|g" \
     -e "s|@OFFICE_HOST@|office.suite366.local|g" \

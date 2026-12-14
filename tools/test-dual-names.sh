@@ -57,6 +57,25 @@ export LICENSE_KEY=eyJhbGciOiJFZERTQSJ9.eyJzY29wZSI6Imluc3RhbmNlIn0.c2ln ADMIN_E
 # `fetch` is how install.sh reads a shipped file; in the test it is the repo.
 fetch() { cat "$REPO/$1"; }
 export -f fetch
+# The `passbolt:` block: the expressions deploy_suite builds from lib/passbolt.sh
+# BEFORE its pipeline (the extraction below starts after them), for the
+# Passbolt gather_passbolt would settle on: bundled on passbolt.<DOMAIN>
+# without LAN names (mdns, dns), on the LAN name in proxy mode, none in proxy
+# mode without LAN names.
+# shellcheck disable=SC1091
+source "$REPO/lib/passbolt.sh"
+PASSBOLT_TLS_SECRET=drive-passbolt-tls PASSBOLT_SMTP_HOST="" PASSBOLT_SMTP_PORT=587
+PASSBOLT_SMTP_TLS=true PASSBOLT_SMTP_USER="" PASSBOLT_SMTP_PASSWORD="" PASSBOLT_SMTP_FROM=""
+passbolt_exprs() { # passbolt_exprs HOST_MODE LAN(0|1) -> sets passbolt_sed
+  PASSBOLT_ENABLED=true PASSBOLT_CLUSTER_ISSUER="$CLUSTER_ISSUER" PASSBOLT_HOST="passbolt.$DOMAIN"
+  if [[ "$1" == proxy ]]; then
+    PASSBOLT_CLUSTER_ISSUER="" PASSBOLT_HOST=passbolt.suite366.local
+    (( $2 )) || { PASSBOLT_ENABLED=false PASSBOLT_HOST=""; }
+  fi
+  passbolt_sed=()
+  local _e
+  while IFS= read -r _e; do passbolt_sed+=(-e "$_e"); done <<<"$(passbolt_values_sed)"
+}
 
 # Pull the three things that decide the outcome straight out of lib/suite.sh:
 # the tag expressions (`#@local`, `#@proxy`, `#@!proxy`, `#@origins`), the
@@ -71,6 +90,7 @@ PIPELINE="$(awk '/\| sed -e "\$local_lines"/,/> "\$vals" \)/' "$REPO/lib/suite.s
 render() { # render <HOST_MODE> <with-LAN-names:0|1> <outfile>
   local HOST_MODE="$1" lan="$2" out="$3" LOCAL_APP_HOST=""
   (( lan )) && LOCAL_APP_HOST=drive.suite366.local
+  passbolt_exprs "$HOST_MODE" "$lan"
   eval "$TAGS"
   eval "fetch values.yaml $PIPELINE" > "$out"
 }

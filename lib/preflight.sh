@@ -425,13 +425,14 @@ check_tls_inputs() {
 # are about to serve with it. All three are trivial to fix now and painful
 # later — a box shipped with a cert that omits the OnlyOffice name looks
 # perfectly healthy until the first document is opened.
-resolve_tls_pair() { # resolve_tls_pair APP|OFFICE|LIVEKIT|TURN
+resolve_tls_pair() { # resolve_tls_pair APP|OFFICE|LIVEKIT|TURN|PASSBOLT
   local svc="$1" cvar="${1}_TLS_CERT_FILE" kvar="${1}_TLS_KEY_FILE" hvar
   case "$svc" in
-    APP)     hvar=APP_HOST ;;
-    OFFICE)  hvar=OFFICE_HOST ;;
-    LIVEKIT) hvar=LIVEKIT_HOST ;;
-    TURN)    hvar=TURN_HOST ;;
+    APP)      hvar=APP_HOST ;;
+    OFFICE)   hvar=OFFICE_HOST ;;
+    LIVEKIT)  hvar=LIVEKIT_HOST ;;
+    TURN)     hvar=TURN_HOST ;;
+    PASSBOLT) hvar=PASSBOLT_HOST ;;
     *) die "resolve_tls_pair: unknown service '$svc'." ;;
   esac
   local cert="${!cvar:-}" key="${!kvar:-}" host="${!hvar}"
@@ -504,6 +505,9 @@ gather_inputs() {
   log "Configuration"
   gather_hosts
   gather_admin_email
+  # After both: its name joins the four, and its first administrator is the
+  # appliance administrator (lib/passbolt.sh).
+  gather_passbolt
   echo
   # Model ids are still written into values.yaml (the app advertises them, even
   # when the local vLLM backend isn't deployed), so we ask for them regardless.

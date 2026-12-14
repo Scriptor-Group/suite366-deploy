@@ -85,6 +85,11 @@ deploy_suite() {
     cert_annotation="cert-manager.io/cluster-issuer: \"$CLUSTER_ISSUER\""
     turn_cert_manager=true
   fi
+  # The `passbolt:` block (lib/passbolt.sh): enabled or not, the customer's own
+  # Passbolt, its one name and certificate, its optional SMTP.
+  local -a passbolt_sed=()
+  local _e
+  while IFS= read -r _e; do passbolt_sed+=(-e "$_e"); done <<<"$(passbolt_values_sed)"
   # values.yaml carries `secrets.VLLM_API_KEY` and `secrets.LICENSE_KEY` in
   # clear and feeds them to Helm — write it under a restrictive umask so the rendered file lands
   # at 0600 (root-only), and follow with an explicit chmod as belt-and-braces
@@ -129,6 +134,7 @@ deploy_suite() {
             -e "s|@ADMIN_EMAIL@|$admin_esc|g" \
             -e "s|@SANDBOX_NAMESPACE@|$SANDBOX_NAMESPACE|g" \
             -e "s|@DATA_DIR@|$DATA_DIR|g" \
+            "${passbolt_sed[@]}" \
         > "$vals" )
   chmod 0600 "$vals"
 
@@ -166,7 +172,17 @@ deploy_suite() {
     # inside the container image, so there is no private CA to inject. The
     # bootstrap certificate is self-signed but is replaced before anyone uses
     # the box for real, and injecting IT would leave a stale CA behind forever.
-    pushed)   ca_file="" ;;
+    # Except for the bundled Passbolt: it lives on the LAN name, under the
+    # local CA (issue_local_certs), and drive-app calls it server-side. That CA
+    # is the LAN names' own, not the bootstrap certificate, and only adds to
+    # the public roots.
+    pushed)
+      if [[ "${PASSBOLT_ENABLED:-false}" == "true" ]]; then
+        ca_file="$DATA_DIR/suite366-local-ca.crt"
+      else
+        ca_file=""
+      fi
+      ;;
     *)        ca_file="$DATA_DIR/suite366-local-ca.crt" ;;
   esac
   write_custom_ca "$vals" "$ca_file"
@@ -356,6 +372,11 @@ patch_coredns_for_appliance_hosts() {
   if [[ -n "${LOCAL_APP_HOST:-}" ]]; then
     names+=("$LOCAL_APP_HOST" "$LOCAL_OFFICE_HOST" "$LOCAL_LIVEKIT_HOST" "$LOCAL_TURN_HOST")
   fi
+  # The bundled Passbolt: drive-app calls it by its one public address (the
+  # domain of the JWT sign-in challenge), so the pods must resolve it too.
+  local pb
+  pb="$(passbolt_names)"
+  if [[ -n "$pb" ]]; then names+=("$pb"); fi
 
   local nh corefile
   nh="$(kc -n kube-system get cm coredns -o jsonpath='{.data.NodeHosts}')"

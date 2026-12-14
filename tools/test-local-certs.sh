@@ -109,6 +109,28 @@ out="$(run issue_local_certs CLUSTER_ISSUER="" LOCAL_CLUSTER_ISSUER="")"
 grep -q "no issuer" <<<"$out" && ok "an empty issuer fails loudly instead of at the API server" \
   || ko "an empty issuer fails loudly instead of at the API server" "$out"
 
+echo "== the bundled Passbolt on its LAN name (proxy mode, lib/passbolt.sh) =="
+: > "$WORK/applied.yaml"
+out="$(run issue_local_certs CLUSTER_ISSUER="" LOCAL_CLUSTER_ISSUER=suite366-local-ca \
+  PASSBOLT_ENABLED=true PASSBOLT_CLUSTER_ISSUER="" PASSBOLT_HOST=passbolt.suite366.local \
+  PASSBOLT_TLS_SECRET=drive-passbolt-tls)"
+grep -q -- "- passbolt.suite366.local" "$WORK/applied.yaml" \
+  && ok "its Certificate is requested from the local CA" || ko "its Certificate is requested from the local CA" "$out"
+grep -q "secretName: drive-passbolt-tls" "$WORK/applied.yaml" \
+  && ok "  into its own Secret" || ko "  into its own Secret"
+: > "$WORK/applied.yaml"
+out="$(run issue_local_certs CLUSTER_ISSUER=suite366-local-ca LOCAL_CLUSTER_ISSUER=suite366-local-ca \
+  PASSBOLT_ENABLED=true PASSBOLT_CLUSTER_ISSUER=suite366-local-ca PASSBOLT_HOST=passbolt.suite366.local \
+  PASSBOLT_TLS_SECRET=drive-passbolt-tls)"
+grep -q "passbolt.suite366.local" "$WORK/applied.yaml" \
+  && ko "no second owner when its Ingress already asks cert-manager" \
+  || ok "no second owner when its Ingress already asks cert-manager"
+: > "$WORK/applied.yaml"
+out="$(run issue_local_certs CLUSTER_ISSUER="" LOCAL_CLUSTER_ISSUER=suite366-local-ca \
+  PASSBOLT_ENABLED=false PASSBOLT_HOST="")"
+grep -q "passbolt" "$WORK/applied.yaml" && ko "nothing for a Passbolt that is not bundled" \
+  || ok "nothing for a Passbolt that is not bundled"
+
 echo "== a re-run must never take a working certificate away =="
 : > "$WORK/applied.yaml"
 out="$(run install_bootstrap_certs \

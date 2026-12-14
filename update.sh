@@ -71,6 +71,11 @@
 #                 registry needed). `refresh` recomputes the box's own
 #                 addresses in denyCidrs (boot, address change) and rolls only
 #                 when they moved. `show` lists the entries.
+#   passbolt status | link <e-mail> [--admin] [--first NAME] [--last NAME]
+#                 the bundled Passbolt (lib/passbolt.sh): its state, and the
+#                 set-up or recovery link of an account — created if needed —
+#                 for a box whose Passbolt has no SMTP to mail it. The link is
+#                 printed on the terminal only.
 #   dns-upstream    hand the cluster's resolver the DNS servers of the connected
 #                   interface ($DATA_DIR/dns/resolv.conf, read by the kubelet),
 #                   and restart CoreDNS when they changed. Run before k3s at
@@ -706,6 +711,160 @@ write_host_json() {
 do_host_facts() {
   write_host_json
   info "host facts published ($(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(", ".join(a for i in d["interfaces"] for a in i["ipv4"]) or "no LAN address")' "$HOST_JSON" 2>/dev/null || true))."
+}
+
+# --- passbolt: the bundled Passbolt, links without mail ----------------------
+# The bundled Passbolt (lib/passbolt.sh, chart drive >= 0.13.0) mails its
+# set-up and recovery links. A box with no SMTP leaves them queued, so the
+# appliance administrator gets them here instead and hands them over:
+#   - nobody by that address: the account is created (`register_user`), user or
+#     administrator, and its set-up link printed;
+#   - invited, set-up never finished: the pending set-up link, rebuilt from the
+#     `register` token Passbolt keeps for it (`recover_user` refuses an account
+#     that is not active, and `show_queued_emails` prints no link);
+#   - active: a new recovery link (`recover_user -c`), e.g. a new browser.
+# A link is a secret: whoever opens it first owns the account. Printed on the
+# terminal only, never logged nor written to a file.
+PASSBOLT_DEPLOY="${PASSBOLT_DEPLOY:-drive-passbolt}"
+PASSBOLT_DB_DEPLOY="${PASSBOLT_DB_DEPLOY:-drive-passbolt-mariadb}"
+
+# A `cake passbolt` command in the Passbolt pod. /etc/environment first: the
+# entrypoint dumps its environment there (server key fingerprint included).
+passbolt_cake() { # passbolt_cake ARGS…
+  kc -n "$NAMESPACE" exec "deploy/$PASSBOLT_DEPLOY" -c passbolt -- bash -c \
+    '. /etc/environment >/dev/null 2>&1; exec /usr/share/php/passbolt/bin/cake passbolt "$@" 2>&1' cake "$@"
+}
+
+# One query in Passbolt's MariaDB, tab-separated, no header. The password comes
+# from the container's own environment, never through argv.
+passbolt_sql() { # passbolt_sql QUERY
+  kc -n "$NAMESPACE" exec "deploy/$PASSBOLT_DB_DEPLOY" -c mariadb -- sh -c \
+    'MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb -u passbolt -N -B passbolt -e "$1"' sql "$1"
+}
+
+# What values.yaml says: bundled, external <url> or off.
+passbolt_mode_of() { # passbolt_mode_of VALUES
+  awk '
+    /^passbolt:/ { inb = 1; next }
+    inb && /^[^ #]/ { inb = 0 }
+    inb && /^  enabled:/ { en = $2 }
+    inb && /^  externalUrl:/ { v = $2; gsub(/"/, "", v); ext = v }
+    END {
+      if (en == "true") print "bundled"
+      else if (ext != "") print "external " ext
+      else print "off"
+    }' "$1" 2>/dev/null
+}
+
+passbolt_require_bundled() {
+  local mode
+  mode="$(passbolt_mode_of "$DATA_DIR/values.yaml")"
+  [[ "$mode" == bundled ]] \
+    || die "no bundled Passbolt on this box (values.yaml: ${mode:-no passbolt block})."
+  kc -n "$NAMESPACE" get deploy "$PASSBOLT_DEPLOY" >/dev/null 2>&1 \
+    || die "deploy/$PASSBOLT_DEPLOY not found in $NAMESPACE (is the release deployed?)."
+}
+
+passbolt_url() {
+  kc -n "$NAMESPACE" get cm "configmap-$PASSBOLT_DEPLOY" \
+    -o jsonpath='{.data.APP_FULL_BASE_URL}' 2>/dev/null
+}
+
+passbolt_status() {
+  local mode
+  mode="$(passbolt_mode_of "$DATA_DIR/values.yaml")"
+  case "$mode" in
+    bundled) ;;
+    external*) info "Passbolt: the customer's own, ${mode#external } (nothing deployed here)."; return 0 ;;
+    *) info "Passbolt: none by default (organisations may give their own in the app)."; return 0 ;;
+  esac
+  local url ready
+  url="$(passbolt_url)"
+  ready="$(kc -n "$NAMESPACE" get deploy "$PASSBOLT_DEPLOY" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  info "Passbolt: bundled, ${url:-address unknown} — ${ready:-0}/1 ready."
+  if [[ "${ready:-0}" == 1 ]] \
+     && kc -n "$NAMESPACE" exec "deploy/$PASSBOLT_DEPLOY" -c passbolt -- \
+          curl -fsS -o /dev/null http://localhost:8080/healthcheck/status.json 2>/dev/null; then
+    info "  healthcheck: OK"
+  else
+    warn "  healthcheck: not answering (sudo k3s kubectl -n $NAMESPACE logs deploy/$PASSBOLT_DEPLOY)"
+  fi
+  local admins
+  admins="$(passbolt_sql "SELECT COUNT(*) FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'admin' AND u.active = 1 AND u.deleted = 0" 2>/dev/null || true)"
+  info "  active administrators: ${admins:-unknown}${admins:+$( [[ "$admins" == 0 ]] && printf ' — get a set-up link: update.sh passbolt link <e-mail> --admin' )}"
+}
+
+passbolt_link() { # passbolt_link EMAIL [--admin] [--first NAME] [--last NAME]
+  local email="${1:-}" role=user first="" last=""
+  shift || true
+  while (( $# )); do
+    case "$1" in
+      --admin) role="admin"; shift ;;
+      --first) first="${2:-}"; shift 2 || die "--first needs a value." ;;
+      --last)  last="${2:-}"; shift 2 || die "--last needs a value." ;;
+      *) die "passbolt link: unknown option '$1'." ;;
+    esac
+  done
+  # Strict on purpose: the address goes into an SQL literal below, so nothing
+  # that could close it (quotes, backslashes, spaces) gets through.
+  [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ ]] \
+    || die "usage: update.sh passbolt link <e-mail> [--admin] [--first NAME] [--last NAME]"
+  email="${email,,}"
+  passbolt_require_bundled
+  local url
+  url="$(passbolt_url)"
+  [[ -n "$url" ]] || die "could not read the Passbolt address (configmap-$PASSBOLT_DEPLOY)."
+
+  local row id active deleted
+  row="$(passbolt_sql "SELECT id, active, deleted FROM users WHERE username = '$email' ORDER BY created DESC LIMIT 1")" \
+    || die "Passbolt's database did not answer (deploy/$PASSBOLT_DB_DEPLOY)."
+  IFS=$'\t' read -r id active deleted <<<"$row"
+
+  local out link=""
+  if [[ -z "$id" ]]; then
+    # Passbolt wants both names. Defaults from the address: `alex+agents@…`
+    # gives Alex / Agents, a plain `alex@…` gives Alex / Passbolt.
+    local localpart="${email%@*}"
+    first="${first:-${localpart%%[+.]*}}"; first="${first^}"
+    if [[ -z "$last" ]]; then
+      if [[ "$localpart" == *+* ]]; then last="${localpart#*+}"; last="${last^}"; else last=Passbolt; fi
+    fi
+    out="$(passbolt_cake register_user -u "$email" -f "$first" -l "$last" -r "$role")" || true
+    link="$(grep -o 'https\?://[^ ]*/setup/start/[^ ]*' <<<"$out" | head -1)"
+    [[ -n "$link" ]] || die "Passbolt refused to create $email: $(grep -v '<' <<<"$out" | grep -i -E 'error|invalid|failed' | head -2 | tr '\n' ' ')"
+    log "Passbolt: $email created ($role) — set-up link:"
+  elif [[ "$deleted" == 1 ]]; then
+    die "$email was deleted in Passbolt: invite it again from Passbolt's Users page."
+  elif [[ "$active" == 0 ]]; then
+    local token
+    token="$(passbolt_sql "SELECT token FROM authentication_tokens WHERE user_id = '$id' AND type = 'register' AND active = 1 ORDER BY created DESC LIMIT 1")" || true
+    [[ "$token" =~ ^[0-9a-f-]{36}$ ]] \
+      || die "$email never finished its set-up and has no pending link: from Passbolt's Users page, resend the invitation, then run this again."
+    link="$url/setup/start/$id/$token"
+    log "Passbolt: $email was invited and never finished — its set-up link:"
+  else
+    out="$(passbolt_cake recover_user -u "$email" -c)" || true
+    link="$(grep -o 'https\?://[^ ]*/setup/recover/[^ ]*' <<<"$out" | head -1)"
+    [[ -n "$link" ]] || die "Passbolt refused a recovery link for $email: $(grep -v '<' <<<"$out" | grep -i -E 'error|not|failed' | head -2 | tr '\n' ' ')"
+    log "Passbolt: $email is active — a new recovery link (new browser, lost key):"
+  fi
+  printf '\n    %s\n\n' "$link"
+  info "A secret: whoever opens it first owns the account. Hand it over directly,"
+  info "to be opened in a browser that has the Passbolt extension."
+  if [[ "$role" == admin && -n "$id" ]]; then
+    info "(--admin only applies to a new account: promote an existing one from Passbolt's Users page.)"
+  fi
+}
+
+do_passbolt() { # do_passbolt status | link EMAIL [--admin] [--first NAME] [--last NAME]
+  local action="${1:-}"
+  shift || true
+  have k3s || die "k3s not found."
+  case "$action" in
+    status) passbolt_status ;;
+    link)   passbolt_link "$@" ;;
+    *) die "usage: update.sh passbolt status | link <e-mail> [--admin] [--first NAME] [--last NAME]" ;;
+  esac
 }
 
 # --- browser-egress: intranet sites for the agents' browser (from the app) ------
@@ -4619,6 +4778,10 @@ case "$MODE" in
   browser-egress)
     do_browser_egress "${2:-}"
     ;;
+  passbolt)
+    shift
+    do_passbolt "$@"
+    ;;
   public-ingress)
     # What check/apply already do, on its own: for suite366-fleet, which wants
     # the entrypoint (and PUBLIC_INGRESS_PORT) before it re-points frpc.
@@ -4626,6 +4789,6 @@ case "$MODE" in
     converge_public_ingress_env
     ;;
   *)
-    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | dns-upstream | dns-fallback | browser-egress consume-trigger|refresh|show | public-ingress)"
+    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | dns-upstream | dns-fallback | browser-egress consume-trigger|refresh|show | passbolt status|link <e-mail> | public-ingress)"
     ;;
 esac

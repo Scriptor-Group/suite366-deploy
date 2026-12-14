@@ -73,11 +73,19 @@ issue_local_certs() {
   install_local_ca
 
   local svc host secret
-  for svc in app office livekit; do
+  local -a svcs=(app office livekit) secrets=("$LOCAL_APP_TLS_SECRET" "$LOCAL_OFFICE_TLS_SECRET" "$LOCAL_LIVEKIT_TLS_SECRET")
+  # The bundled Passbolt is on the LAN name in proxy mode (lib/passbolt.sh). An
+  # explicit Certificate only when its Ingress carries no issuer annotation:
+  # otherwise cert-manager already issues it, and two owners fight over one Secret.
+  if [[ "${PASSBOLT_ENABLED:-false}" == "true" && -z "${PASSBOLT_CLUSTER_ISSUER:-}" ]]; then
+    svcs+=(passbolt); secrets+=("$PASSBOLT_TLS_SECRET")
+  fi
+  for svc in "${svcs[@]}"; do
     case "$svc" in
-      app)     host="$LOCAL_APP_HOST";     secret="$LOCAL_APP_TLS_SECRET" ;;
-      office)  host="$LOCAL_OFFICE_HOST";  secret="$LOCAL_OFFICE_TLS_SECRET" ;;
-      livekit) host="$LOCAL_LIVEKIT_HOST"; secret="$LOCAL_LIVEKIT_TLS_SECRET" ;;
+      app)      host="$LOCAL_APP_HOST";      secret="$LOCAL_APP_TLS_SECRET" ;;
+      office)   host="$LOCAL_OFFICE_HOST";   secret="$LOCAL_OFFICE_TLS_SECRET" ;;
+      livekit)  host="$LOCAL_LIVEKIT_HOST";  secret="$LOCAL_LIVEKIT_TLS_SECRET" ;;
+      passbolt) host="$PASSBOLT_HOST";       secret="$PASSBOLT_TLS_SECRET" ;;
     esac
     kc apply -f - >/dev/null <<EOF || die "could not request the certificate for $host."
 apiVersion: cert-manager.io/v1
@@ -99,7 +107,7 @@ EOF
   # Non-fatal: issuance from a local CA takes seconds, but a box whose LAN
   # certificate is one minute late is still a working box on the public name.
   local secret_wait
-  for secret_wait in "$LOCAL_APP_TLS_SECRET" "$LOCAL_OFFICE_TLS_SECRET" "$LOCAL_LIVEKIT_TLS_SECRET"; do
+  for secret_wait in "${secrets[@]}"; do
     kc -n "$NAMESPACE" wait --for=condition=Ready "certificate/$secret_wait" --timeout=120s >/dev/null 2>&1 \
       || warn "certificate/$secret_wait not issued yet — the LAN name will show a TLS error until it is."
   done
@@ -121,12 +129,16 @@ install_provided_certs() {
   kc create namespace "$NAMESPACE" --dry-run=client -o yaml | kc apply -f - >/dev/null
 
   local svc secret cert key
-  for svc in APP OFFICE LIVEKIT TURN; do
+  local -a svcs=(APP OFFICE LIVEKIT TURN)
+  # The bundled Passbolt's own name (lib/passbolt.sh), resolved by preflight.
+  if [[ "${PASSBOLT_ENABLED:-false}" == "true" ]]; then svcs+=(PASSBOLT); fi
+  for svc in "${svcs[@]}"; do
     case "$svc" in
-      APP)     secret="$APP_TLS_SECRET";     cert="$APP_TLS_CERT_FILE";     key="$APP_TLS_KEY_FILE" ;;
-      OFFICE)  secret="$OFFICE_TLS_SECRET";  cert="$OFFICE_TLS_CERT_FILE";  key="$OFFICE_TLS_KEY_FILE" ;;
-      LIVEKIT) secret="$LIVEKIT_TLS_SECRET"; cert="$LIVEKIT_TLS_CERT_FILE"; key="$LIVEKIT_TLS_KEY_FILE" ;;
-      TURN)    secret="$TURN_TLS_SECRET";    cert="$TURN_TLS_CERT_FILE";    key="$TURN_TLS_KEY_FILE" ;;
+      APP)      secret="$APP_TLS_SECRET";      cert="$APP_TLS_CERT_FILE";      key="$APP_TLS_KEY_FILE" ;;
+      OFFICE)   secret="$OFFICE_TLS_SECRET";   cert="$OFFICE_TLS_CERT_FILE";   key="$OFFICE_TLS_KEY_FILE" ;;
+      LIVEKIT)  secret="$LIVEKIT_TLS_SECRET";  cert="$LIVEKIT_TLS_CERT_FILE";  key="$LIVEKIT_TLS_KEY_FILE" ;;
+      TURN)     secret="$TURN_TLS_SECRET";     cert="$TURN_TLS_CERT_FILE";     key="$TURN_TLS_KEY_FILE" ;;
+      PASSBOLT) secret="$PASSBOLT_TLS_SECRET"; cert="$PASSBOLT_TLS_CERT_FILE"; key="$PASSBOLT_TLS_KEY_FILE" ;;
     esac
     # resolve_tls_pair() filled these in during preflight; an empty one here
     # means the install order changed and we would create a broken Secret.

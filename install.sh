@@ -56,6 +56,20 @@
 #                              may be empty — and the app lets the first
 #                              administrator be created from the LAN only
 #                              (never through the public tunnel).
+#   PASSBOLT_MODE              the Passbolt every organisation gets by default
+#                              for the agents' browser sign-in: bundled
+#                              (default, deployed next to the app) | external
+#                              (yours, at PASSBOLT_URL) | off. Organisation
+#                              administrators can still pick another one, or
+#                              none, in the app. See lib/passbolt.sh.
+#   PASSBOLT_HOST              bundled: its one name (default passbolt.<DOMAIN>,
+#                              passbolt.<LOCAL_DOMAIN> in proxy mode — LAN only).
+#                              TLS_MODE=provided: PASSBOLT_TLS_{CERT,KEY}_FILE
+#                              or the shared pair must cover it.
+#   PASSBOLT_URL               external: your Passbolt's address
+#   PASSBOLT_SMTP_HOST, _PORT, bundled, optional: outgoing mail (invitations).
+#   _TLS, _USER, _PASSWORD,    Without it: update.sh passbolt link <e-mail>
+#   _FROM
 #   LICENSE_KEY                optional instance licence (EdDSA JWT, scope
 #                              "instance", issued off-box by the owner). Lets
 #                              the box host several organisations, seats
@@ -193,7 +207,7 @@ load_module() { # load_module NAME  (=> sources lib/NAME.sh)
 
 # Load order matters: config (defaults) and common (helpers) first, then each
 # deploy step in the order main() calls it.
-MODULES=(config common preflight network k3s vllm cert-manager suite ingress vllm-db mdns updater backup summary)
+MODULES=(config common preflight passbolt network k3s vllm cert-manager suite ingress vllm-db mdns updater backup summary)
 for _m in "${MODULES[@]}"; do load_module "$_m"; done
 
 main() {

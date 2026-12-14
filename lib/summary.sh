@@ -140,7 +140,7 @@ AI
       A copy of the CA you supplied: /usr/local/share/suite366-issuing-ca.crt' )
       Renewal is YOUR process: replace the certificate in the Secrets
       $APP_TLS_SECRET / $OFFICE_TLS_SECRET / $LIVEKIT_TLS_SECRET /
-      $TURN_TLS_SECRET (namespace $NAMESPACE), then restart livekit for TURN.
+      $TURN_TLS_SECRET$( [[ "${PASSBOLT_ENABLED:-false}" == "true" ]] && printf ' / %s' "$PASSBOLT_TLS_SECRET" ) (namespace $NAMESPACE), then restart livekit for TURN.
       Nothing on this box watches their expiry."
   elif [[ "$TLS_MODE" == "pushed" ]]; then
     tls_block=" TLS: the public names use a certificate issued by the Scriptor proxy
@@ -176,6 +176,33 @@ AI
                      sudo \$EDITOR $BACKUP_PRIVATE_DIR/backup.env   (BACKUP_REPO=…)
                      sudo $DATA_DIR/backup.sh init && sudo $DATA_DIR/backup.sh run"
   fi
+
+  # Passbolt (lib/passbolt.sh): which one the organisations get by default, and
+  # how the first administrator reaches it — the one thing a box without SMTP
+  # cannot tell anybody by mail.
+  local passbolt_block
+  case "$PASSBOLT_MODE" in
+    bundled)
+      passbolt_block=" Passbolt        : https://$PASSBOLT_HOST — the default password manager of
+                   every organisation (agents' browser sign-in).
+                   ${ADMIN_EMAIL:+First administrator: $ADMIN_EMAIL (set-up link by mail$( [[ -z "$PASSBOLT_SMTP_HOST" ]] && printf ' — none: no SMTP' )).
+                   }Set-up / recovery link for anyone, without mail:
+                     sudo $DATA_DIR/update.sh passbolt link <e-mail> [--admin]
+                   Organisation administrators may pick another one in the app."
+      if [[ "$HOST_MODE" == "proxy" ]]; then
+        passbolt_block+="
+                   LAN name only: members open it from the office network."
+      fi
+      ;;
+    external)
+      passbolt_block=" Passbolt        : $PASSBOLT_EXTERNAL_URL (yours) — the default of every
+                   organisation; administrators may pick another one in the app."
+      ;;
+    *)
+      passbolt_block=" Passbolt        : none by default; organisation administrators may give
+                   their own in the app (Settings > Organisation > Integrations)."
+      ;;
+  esac
 
   # The licence decides how many organisations the box may host and pools the
   # seats across them; its ABSENCE is the common case on a fresh box and is
@@ -227,6 +254,7 @@ $dns_block
                    LAN IP via Traefik$( [[ -n "$mdns_on" ]] && printf ' + dynamic mDNS' ).
  systemd services: suite366-net, suite366-vllm$( [[ -n "$mdns_on" ]] && printf ', suite366-avahi-aliases' ), k3s
 $backup_block
+$passbolt_block
 $lic_block
 $first_block
  Updates         : checked daily (suite366-update.timer, notify-only).
