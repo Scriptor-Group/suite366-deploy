@@ -150,6 +150,11 @@ deploy_suite() {
     chown root:1001 "$DATA_DIR/$d"
     chmod 0770 "$DATA_DIR/$d"
   done
+  # The rclone pod's volumes (values.yaml `rclone:`): read by uid 1001, never
+  # written by the pod; an NFS export is mounted under it by root.
+  mkdir -p "$DATA_DIR/remote-storage"
+  chown root:1001 "$DATA_DIR/remote-storage"
+  chmod 0750 "$DATA_DIR/remote-storage"
 
   patch_coredns_for_appliance_hosts
   # CA à monter dans drive-app via `customCA` (+ `NODE_EXTRA_CA_CERTS`). Sans
