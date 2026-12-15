@@ -2257,6 +2257,21 @@ if app_version and not any(re.match(r"^rclone:", l) for l in lines):
         "    readOnly: true",
     ])
     added += 1
+# vaultwarden: the agents' browser vault (chart drive >= 0.14.0), appended the
+# same way. Its data is a schema of the app's Postgres: nothing on the host,
+# backed up by the existing pg_dump. Harmless under an older chart, which
+# ignores the key. Present = left alone.
+if app_version and not any(re.match(r"^vaultwarden:", l) for l in lines):
+    while lines and lines[-1] == "":
+        lines.pop()
+    lines.extend([
+        "",
+        "# Agents' browser vault (chart drive >= 0.14.0), added by update.sh: see",
+        "# the template's values.yaml. Backed up with the database.",
+        "vaultwarden:",
+        "  enabled: true",
+    ])
+    added += 1
 # Deliberately NOT converged here: `config.APPLIANCE_ADMIN_EMAIL` and
 # `config.APPLIANCE_CLAIM_LAN_ONLY` (both only gate the FIRST organisation of a
 # virgin box — every box that runs this has one already, and adding either

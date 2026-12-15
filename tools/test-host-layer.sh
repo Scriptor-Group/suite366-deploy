@@ -409,7 +409,7 @@ absent   "workbench éteint par l'admin : pas de quota injecté" "$(cat "$OFF/va
 # Le navigateur des agents : bloc ajouté entier en fin de fichier quand il manque,
 # adresse de l'API = node-ip de la config k3s ; présent = jamais touché.
 contains "juillet : bloc browser ajouté"          "$(cat "$JULY/values.yaml")" "browser:"
-check    "juillet : browser puis rclone en dernier, clés de premier niveau" "$(grep -E '^[a-zA-Z]' "$JULY/values.yaml" | tail -2 | tr '\n' ' ')" "browser: rclone: "
+check    "juillet : browser, rclone puis vaultwarden en dernier, clés de premier niveau" "$(grep -E '^[a-zA-Z]' "$JULY/values.yaml" | tail -3 | tr '\n' ' ')" "browser: rclone: vaultwarden: "
 absent   "juillet : sans config k3s, pas d'adresse d'API (lue par le chart)" "$(sed -n '/^browser:/,$p' "$JULY/values.yaml")" "apiserverCidrs"
 # rclone (stockages distants) : bloc ajouté entier en fin de fichier, volumes sous DATA_DIR,
 # dossier créé lisible par le pod ; présent = jamais touché.
@@ -419,7 +419,15 @@ ROFF="$WORK/rclone-off"; mkdir -p "$ROFF/llm"; cp "$BOX/llm/.env" "$ROFF/llm/.en
 { sed '/^# Remote storages/,$d' "$JULY/values.yaml"; printf 'rclone:\n  enabled: false\n'; } > "$ROFF/values.yaml"
 vals_run "$ROFF"
 check    "rclone éteint par l'admin : un seul bloc"   "$(grep -c '^rclone:' "$ROFF/values.yaml")" "1"
-check    "rclone éteint par l'admin : reste éteint, rien d'injecté" "$(sed -n '/^rclone:/,$p' "$ROFF/values.yaml" | tr '\n' '|')" "rclone:|  enabled: false|"
+check    "rclone éteint par l'admin : reste éteint, rien d'injecté" "$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['rclone'])" "$ROFF/values.yaml")" "{'enabled': False}"
+# vaultwarden (coffre des agents, chart >= 0.14.0) : bloc ajouté entier en fin de fichier,
+# rien sur l'hôte (schéma de la base) ; présent = jamais touché.
+check    "juillet : bloc vaultwarden ajouté, allumé" "$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['vaultwarden'])" "$JULY/values.yaml")" "{'enabled': True}"
+VOFF="$WORK/vaultwarden-off"; mkdir -p "$VOFF/llm"; cp "$BOX/llm/.env" "$VOFF/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$VOFF/llm/profiles.sh"
+{ sed '/^# Agents. browser vault/,$d' "$JULY/values.yaml"; printf 'vaultwarden:\n  enabled: false\n'; } > "$VOFF/values.yaml"
+vals_run "$VOFF"
+check    "vaultwarden éteint par l'admin : un seul bloc" "$(grep -c '^vaultwarden:' "$VOFF/values.yaml")" "1"
+check    "vaultwarden éteint par l'admin : reste éteint" "$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['vaultwarden'])" "$VOFF/values.yaml")" "{'enabled': False}"
 BRW="$WORK/browser"; mkdir -p "$BRW/llm"; cp "$BOX/llm/.env" "$BRW/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$BRW/llm/profiles.sh"
 printf 'node-ip: 10.99.0.1\nflannel-iface: suite0\ntls-san:\n  - 10.99.0.1\n' > "$BRW/k3s-config.yaml"
 cat > "$BRW/values.yaml" <<'Y'

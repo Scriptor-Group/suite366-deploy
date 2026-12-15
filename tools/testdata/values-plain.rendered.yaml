@@ -437,3 +437,15 @@ rclone:
   localVolumes:
     hostPath: /opt/suite366/remote-storage
     readOnly: true
+
+# Agents' browser vault (suite-366 documentation/37-navigateur-agents.md, chart
+# drive >= 0.14.0): a Vaultwarden where the app keeps the logins its agents'
+# browser signs in with. The app registers its own accounts there (one per
+# organisation, one managed account per member) and nobody opens it in a
+# browser: no ingress, no web UI, reached by the app's pods only. Its tables
+# live in the `vaultwarden` schema of the app's Postgres, so the nightly
+# pg_dump (backup.sh) backs it up and restores it with the app, at the same
+# instant: nothing else to back up. No SMTP on purpose. An organisation can
+# still pick another Vaultwarden or Bitwarden in the app.
+vaultwarden:
+  enabled: true
