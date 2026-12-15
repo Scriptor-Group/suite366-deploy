@@ -409,8 +409,17 @@ absent   "workbench éteint par l'admin : pas de quota injecté" "$(cat "$OFF/va
 # Le navigateur des agents : bloc ajouté entier en fin de fichier quand il manque,
 # adresse de l'API = node-ip de la config k3s ; présent = jamais touché.
 contains "juillet : bloc browser ajouté"          "$(cat "$JULY/values.yaml")" "browser:"
-check    "juillet : browser en dernier, clé de premier niveau" "$(grep -E '^[a-zA-Z]' "$JULY/values.yaml" | tail -1)" "browser:"
+check    "juillet : browser puis rclone en dernier, clés de premier niveau" "$(grep -E '^[a-zA-Z]' "$JULY/values.yaml" | tail -2 | tr '\n' ' ')" "browser: rclone: "
 absent   "juillet : sans config k3s, pas d'adresse d'API (lue par le chart)" "$(sed -n '/^browser:/,$p' "$JULY/values.yaml")" "apiserverCidrs"
+# rclone (stockages distants) : bloc ajouté entier en fin de fichier, volumes sous DATA_DIR,
+# dossier créé lisible par le pod ; présent = jamais touché.
+if python3 -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1]))['rclone']; assert d=={'enabled':True,'localVolumes':{'hostPath':sys.argv[2]+'/remote-storage','readOnly':True}}, d" "$JULY/values.yaml" "$JULY" 2>/dev/null; then ok "juillet : bloc rclone, volumes sous DATA_DIR en lecture seule"; else ko "juillet : bloc rclone, volumes sous DATA_DIR en lecture seule" "$(sed -n '/^rclone:/,$p' "$JULY/values.yaml" | tr '\n' '|')"; fi
+[[ -d "$JULY/remote-storage" ]] && ok "juillet : dossier des volumes rclone créé" || ko "juillet : dossier des volumes rclone créé"
+ROFF="$WORK/rclone-off"; mkdir -p "$ROFF/llm"; cp "$BOX/llm/.env" "$ROFF/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$ROFF/llm/profiles.sh"
+{ sed '/^# Remote storages/,$d' "$JULY/values.yaml"; printf 'rclone:\n  enabled: false\n'; } > "$ROFF/values.yaml"
+vals_run "$ROFF"
+check    "rclone éteint par l'admin : un seul bloc"   "$(grep -c '^rclone:' "$ROFF/values.yaml")" "1"
+check    "rclone éteint par l'admin : reste éteint, rien d'injecté" "$(sed -n '/^rclone:/,$p' "$ROFF/values.yaml" | tr '\n' '|')" "rclone:|  enabled: false|"
 BRW="$WORK/browser"; mkdir -p "$BRW/llm"; cp "$BOX/llm/.env" "$BRW/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$BRW/llm/profiles.sh"
 printf 'node-ip: 10.99.0.1\nflannel-iface: suite0\ntls-san:\n  - 10.99.0.1\n' > "$BRW/k3s-config.yaml"
 cat > "$BRW/values.yaml" <<'Y'

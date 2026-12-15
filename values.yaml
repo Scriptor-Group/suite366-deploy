@@ -509,3 +509,19 @@ browser:
     allowHosts: ""
     intranetCidrs: []
     denyCidrs: ""
+
+# Remote storages (suite-366 documentation/10-drive.md, chart drive >= 0.13.0):
+# an `rclone rcd --rc-serve` the app drives over its rc API to list and read
+# SMB shares and mounted volumes; the app speaks neither SMB nor NFS. Stateless
+# (its config lives in /tmp, the app recreates its remotes after a restart),
+# its password generated in secret-drive-app, the image pinned by the chart.
+# Only the app's pods reach it, and it only reaches out on TCP 445 (SMB).
+#  @DATA_DIR@/remote-storage -> /mnt in the rclone pod (REMOTE_STORAGE_LOCAL_ROOT)
+#    one subfolder per volume: an NFS export mounted on the host at
+#    @DATA_DIR@/remote-storage/<name> shows up in the pod without a restart,
+#    and an appliance admin picks it in the app. Read-only for now.
+rclone:
+  enabled: true
+  localVolumes:
+    hostPath: @DATA_DIR@/remote-storage
+    readOnly: true

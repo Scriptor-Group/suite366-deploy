@@ -30,6 +30,7 @@ curl -fsSL https://get.suite366.ai/install.sh | sudo bash
 - [Running without a GPU](#running-without-a-gpu-test--non-spark-hosts)
 - [Measured GB10 realities](#measured-gb10-realities-read-before-tuning)
 - [Wiring the AI](#wiring-the-ai-automatic)
+- [Remote storages](#remote-storages-smb-shares-nfs-volumes)
 - [Repository layout](#repository-layout)
 - [Operations](#operations)
 - [Backups](#backups)
@@ -49,6 +50,7 @@ curl -fsSL https://get.suite366.ai/install.sh | sudo bash
 | **Suite 366** (`drive` chart 0.7.1) | drive-app + Postgres (pgvector) + Redis + S3 object store (RustFS; MinIO on boxes installed before Oct 2026) + OnlyOffice + LiveKit/TURN, all in-cluster |
 | **Sandbox** (`sandbox` namespace) | code-exec stack (`sandbox-api` + on-demand `sandbox-runner` pods, PSS restricted), wired to drive-app via `SANDBOX_API_URL` and a shared `SANDBOX_API_KEY` |
 | **Workbench** (`workbench` namespace) | per-user persistent dev sandbox (terminal + opencode + Firefox desktop): one pod + one PVC + one NetworkPolicy per user, driven by `sandbox-api`; `/wb-desktop/` and `/dav/` routed to the ws port |
+| **Remote storages** (`drive-rclone`) | `rclone rcd` the app drives to list and read the customer's SMB shares and the NFS exports mounted under `/opt/suite366/remote-storage` (chart drive >= 0.13.0); reached by drive-app only, reaches out on TCP 445 only |
 | **TLS** | self-signed local CA (cert-manager) by default, or **your own certificates** (`TLS_MODE=provided`) |
 | **Backups** | nightly `restic` to an S3 destination, encrypted with a key held only on the box |
 | **DNS** | mDNS/Avahi by default (`*.suite366.local`, no client config), **your own DNS** (`HOST_MODE=dns`), or a public name through Scriptor's proxy *alongside* the LAN ones (`HOST_MODE=proxy`) |
@@ -1434,6 +1436,41 @@ first boot, which has to download, impossible. Setting it by hand on a service
 A stack left half-started by an older host layer is repaired with
 `sudo systemctl restart suite366-vllm` once the network is up.
 
+## Remote storages (SMB shares, NFS volumes)
+
+The app shows a customer's file shares in Drive (Settings of the organisation
+-> Remote storages) without speaking SMB or NFS itself: everything goes through
+the `drive-rclone` pod (`rclone rcd --rc-serve`, chart drive >= 0.13.0), which
+the app drives over rclone's rc API. The pod keeps nothing (its config lives
+in `/tmp`; the app recreates its remotes after a restart) and its password is
+generated in `secret-drive-app`. A NetworkPolicy lets only drive-app in, and
+lets rclone out on TCP 445 (SMB) only, without DNS: the app checks the host an
+admin typed (cloud metadata, loopback and link-local refused, private networks
+allowed) and hands rclone an IP address.
+
+- **SMB shares**: nothing to do on the host. The box must reach the NAS on
+  445; give the NAS a stable address.
+- **NFS exports** are mounted **on the host**, one subfolder per volume under
+  `/opt/suite366/remote-storage` (`/mnt` in the pod, read-only). A mount made
+  after the pod started shows up without a restart. Until the app can ask for
+  a mount itself, mount by hand (NFSv4: an NFSv3 server without `mountd` refuses
+  it; `nfs-common` must be installed):
+
+  ```bash
+  sudo mkdir -p /opt/suite366/remote-storage/archives
+  echo 'nas.lan:/volume1/archives /opt/suite366/remote-storage/archives nfs4 ro,_netdev,nofail 0 0' \
+    | sudo tee -a /etc/fstab
+  sudo mount /opt/suite366/remote-storage/archives
+  ```
+
+  The pod runs as uid 1001: the files must be readable by it (world-readable,
+  or a group added with `rclone.supplementalGroups` in `values.yaml`). An
+  appliance admin then picks `archives` in the app; an organisation admin
+  never sees the volumes.
+- `update.sh` adds the `rclone:` block to an existing box's `values.yaml`
+  (present = left alone: `enabled: false` keeps it off) and creates the folder
+  `root:1001 0750`.
+
 ## Licensing and several organisations
 
 A box belongs to **one customer**, who may run **several organisations** on it
@@ -1512,6 +1549,10 @@ app version).
   admin page included): prefer a name pinned to a narrow network. Between a
   change of the box's LAN address and the refresh that follows it (seconds,
   minutes when the box is busy), the new address is not yet denied.
+- **Remote storages**: rclone's rc API reaches everything rclone can (shares,
+  mounted volumes); its Service is internal and its NetworkPolicy admits
+  drive-app only. Never expose port 5572 nor run rclone with `-v`/`-vv`: its
+  errors repeat the parameters of a call, SMB passwords included.
 - **CVE-2026-126533** (kube-controller-manager up to v1.36.7, so every k3s
   this installer has put on a box): a crafted ownerReference can send the
   garbage collector's token, which reads every Secret, to a pod behind a proxy.

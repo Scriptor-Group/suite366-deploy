@@ -2240,6 +2240,23 @@ if bi is not None and any(re.match(r"^  enabled:\s*true\b", l) for l in lines[bi
             '    denyCidrs: ""',
         ]
         added += 1
+# rclone: the remote-storage sidecar (chart drive >= 0.13.0), the whole block
+# as the template renders it, appended at the end when the file has none.
+# Present = left alone (an admin who set `enabled: false` keeps it off).
+if app_version and not any(re.match(r"^rclone:", l) for l in lines):
+    while lines and lines[-1] == "":
+        lines.pop()
+    lines.extend([
+        "",
+        "# Remote storages (chart drive >= 0.13.0), added by update.sh: see the",
+        "# template's values.yaml for the details. NFS exports go under hostPath.",
+        "rclone:",
+        "  enabled: true",
+        "  localVolumes:",
+        "    hostPath: " + data_dir + "/remote-storage",
+        "    readOnly: true",
+    ])
+    added += 1
 # Deliberately NOT converged here: `config.APPLIANCE_ADMIN_EMAIL` and
 # `config.APPLIANCE_CLAIM_LAN_ONLY` (both only gate the FIRST organisation of a
 # virgin box — every box that runs this has one already, and adding either
@@ -2285,6 +2302,11 @@ PY
     chown "root:$APP_GID" "$DATA_DIR/$d" 2>/dev/null || true   # not root under the self-test
     chmod 0770 "$DATA_DIR/$d" 2>/dev/null || true
   done
+  # The rclone pod's volumes, like lib/suite.sh makes them: read by the pod,
+  # never written by it.
+  mkdir -p "$DATA_DIR/remote-storage"
+  chown "root:$APP_GID" "$DATA_DIR/remote-storage" 2>/dev/null || true
+  chmod 0750 "$DATA_DIR/remote-storage" 2>/dev/null || true
   if [[ -f "$DATA_DIR/values-appliance-update.yaml" ]]; then
     rm -f "$DATA_DIR/values-appliance-update.yaml"
     info "legacy values-appliance-update.yaml overlay removed (folded into values.yaml)."
