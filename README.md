@@ -972,6 +972,13 @@ carries both the agent and the pinned `restic` binary, which an air-gapped box
 has no other way to obtain. Retention defaults to 7 daily / 4 weekly / 6 monthly and is
 applied with `restic forget --prune` at the end of every run.
 
+A run cut short by a power failure leaves its lock in the repository, and restic
+never ignores one by itself: every later prune (or, after a cut during a prune,
+every later command) would fail, night after night. Each run therefore starts
+with `restic unlock`, which removes only stale locks — made on this host by a
+process that no longer exists, or not refreshed for 30 minutes — and says so in
+the run's log. A lock held by a run still going, here or elsewhere, is left alone.
+
 ### What is in a snapshot
 
 | Tag | Content | Why |
