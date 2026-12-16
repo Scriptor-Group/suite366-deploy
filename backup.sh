@@ -416,6 +416,30 @@ restic_env() {
 
 res() { "$RESTIC_BIN" "$@"; }
 
+# A restic that dies holding a lock (power cut, OOM kill, a reboot mid-run)
+# leaves the lock file in the repository, and restic NEVER ignores one when it
+# takes a lock: staleness is only looked at by `restic unlock`. A dead shared
+# lock (backup) makes every later prune fail; a dead exclusive one (prune,
+# forget) makes every later command fail — night after night, not 30 minutes.
+# Measured on a box (Dec 2026): a cut during the nightly backup, and every run
+# after it ended "partial — failed: prune". `unlock` without --remove-all only
+# removes stale locks: made on this host by a process that no longer exists,
+# or not refreshed for 30 minutes (a live restic refreshes its own every 5), so
+# it never takes a lock from a run that is still going, here or elsewhere.
+# Called before the first command of a session. A failure is not reported
+# here: on a destination with no repository yet there is nothing to unlock,
+# and any other cause makes the command that follows fail, and say why.
+clear_stale_locks() { # clear_stale_locks [REPO PASS_FILE] — default: the repository in use
+  local out
+  if (( $# )); then
+    out="$(res_at "$1" "$2" unlock 2>&1)" || return 0
+  else
+    out="$(res unlock 2>&1)" || return 0
+  fi
+  [[ -n "$out" ]] && info "restic: $out (left by a run that did not finish)"
+  return 0
+}
+
 require_restic() {
   [[ -x "$RESTIC_BIN" ]] || die "restic not found at $RESTIC_BIN (re-run install.sh, or set RESTIC_BIN)."
 }
@@ -829,8 +853,8 @@ do_run() {
     die "restic not found at $RESTIC_BIN (re-run install.sh, or apply an offline package)."
   fi
   # One run at a time. The timer and an operator running this by hand would
-  # otherwise fight over the repository lock, which restic resolves by making
-  # one of them wait for a stale lock timeout.
+  # otherwise fight over the repository lock: restic does not wait, the second
+  # one fails on the first one's lock.
   exec 9>"$LOCK_FILE"
   if ! flock -n 9; then
     # A key rotation holds the lock for as long as it copies — hours on a large
@@ -847,6 +871,9 @@ do_run() {
   write_state_json
 
   log "Backup -> $(redact_repo "$BACKUP_REPO")"
+  # Before the existence check: `snapshots` fails on a dead exclusive lock,
+  # and do_init would then try to create a repository that is already there.
+  clear_stale_locks
   res snapshots >/dev/null 2>&1 || do_init
 
   run_components
@@ -902,6 +929,7 @@ do_prune() {
   require_restic
   configured || die "no destination configured."
   restic_env
+  clear_stale_locks
   log "Applying retention"
   do_prune_inner || die "restic forget/prune failed."
   collect_snapshots
@@ -952,6 +980,7 @@ do_restore() {
     && die "$target is not empty — extract into a fresh directory."
   mkdir -p "$target"; chmod 0700 "$target"
   restic_env
+  clear_stale_locks
   log "Extracting snapshot '$snap' into $target"
   res restore "$snap" --target "$target" || die "restic restore failed."
   cat <<EOF
@@ -1082,6 +1111,7 @@ EOF
   fi
 
   restic_env
+  clear_stale_locks
 
   # --- 1. extract ---------------------------------------------------------------
   chmod 0700 "$stage"
@@ -1887,6 +1917,9 @@ shred_repo() { # shred_repo REPO PASS_FILE
     warn "cannot open $(redact_repo "$repo") with its key (restic exit $rc)."
     return 1
   fi
+  # forget and prune take an exclusive lock: a copy cut by a power failure
+  # would otherwise keep the old repository alive, retried every night.
+  clear_stale_locks "$repo" "$pass"
   ids="$(res_at "$repo" "$pass" snapshots --json 2>/dev/null | snapshot_ids)" || return 1
   if [[ -n "$ids" ]]; then
     # shellcheck disable=SC2086 # one argument per snapshot id
@@ -2107,6 +2140,7 @@ do_rotate_key() { # do_rotate_key REQUESTED_BY
   trap rotation_on_exit EXIT
   log "Rotating the repository key (requested by $by)"
   restic_env
+  clear_stale_locks "$old" "$PASS_FILE"
 
   ids="$(res_at "$old" "$PASS_FILE" snapshots --json 2>/dev/null | snapshot_ids)" \
     || rot_fail "the repository in use does not open with the key in use"

@@ -1263,6 +1263,65 @@ else
   printf '  \033[33mSKIP\033[0m key rotation with a real restic (no restic on PATH)\n'
 fi
 
+echo "== a lock left by a restic that died (skipped if restic is absent) =="
+# A power cut during the nightly backup (measured on a box, Dec 2026): restic
+# leaves its lock in the repository and never ignores one when it takes a
+# lock, so every later prune failed and every run after the cut was partial.
+if PATH="$ORIG_PATH" command -v restic >/dev/null 2>&1; then
+  REAL_RESTIC="$(PATH="$ORIG_PATH" command -v restic)"
+  command rm -rf "$RTP" "$RT/dest"; command rm -f "$RTB/state.json" "$RTB/.key-reveal"
+  LREPO="$RT/dest/locked"; mkdir -p "$RT/dest"
+  rot_env "$LREPO"
+  printf 'a-key\n' > "$RTP/repo.pass"; chmod 0600 "$RTP/repo.pass"
+  export RB_RESTIC="$REAL_RESTIC"
+  rb run; rc=$?
+  check "real restic: a first backup" "$rc" "0"
+  lr() { "$REAL_RESTIC" --no-cache -r "$LREPO" --password-file "$RTP/repo.pass" "$@"; }
+
+  # A backup that never gets the end of its stdin, killed like a power cut
+  # would: no chance to remove its lock. restic itself in the background, not
+  # a function: $! has to be restic's PID, not a subshell's.
+  mkfifo "$WORK/stuck"
+  "$REAL_RESTIC" --no-cache -r "$LREPO" --password-file "$RTP/repo.pass" \
+    backup --stdin --stdin-filename stuck <"$WORK/stuck" >/dev/null 2>&1 &
+  stuck=$!
+  exec 7>"$WORK/stuck"
+  for _ in $(seq 50); do [[ -n "$(ls -A "$LREPO/locks" 2>/dev/null)" ]] && break; sleep 0.2; done
+  kill -9 "$stuck" 2>/dev/null; wait "$stuck" 2>/dev/null
+  exec 7>&-
+  [[ -n "$(ls -A "$LREPO/locks" 2>/dev/null)" ]] \
+    && ok "real restic: a killed backup leaves its lock behind" \
+    || ko "real restic: a killed backup leaves its lock behind"
+  if lr forget --keep-last 1 --prune >/dev/null 2>&1; then
+    ko "…and restic itself refuses to prune past it"
+  else
+    ok "…and restic itself refuses to prune past it"
+  fi
+
+  rb run; rc=$?
+  check "the next run succeeds, prune included" "$rc" "0"
+  (( rc == 0 )) || rout
+  check "…reported as a success" "$(rjson last_run.status)" "success"
+  contains "…and the log says a dead run's lock was removed" "did not finish" "$(rout)"
+  check "…no lock is left in the repository" "$(ls -A "$LREPO/locks" 2>/dev/null)" ""
+
+  # A lock held by a run that is still going is not touched.
+  "$REAL_RESTIC" --no-cache -r "$LREPO" --password-file "$RTP/repo.pass" \
+    backup --stdin --stdin-filename stuck <"$WORK/stuck" >/dev/null 2>&1 &
+  stuck=$!
+  exec 7>"$WORK/stuck"
+  for _ in $(seq 50); do [[ -n "$(ls -A "$LREPO/locks" 2>/dev/null)" ]] && break; sleep 0.2; done
+  rb prune; rc=$?
+  absent "a live run's lock is left alone" "did not finish" "$(rout)"
+  [[ -n "$(ls -A "$LREPO/locks" 2>/dev/null)" ]] \
+    && ok "…it is still in the repository" || ko "…it is still in the repository"
+  exec 7>&-
+  wait "$stuck" 2>/dev/null
+  unset RB_RESTIC
+else
+  printf '  \033[33mSKIP\033[0m dead restic lock (no restic on PATH)\n'
+fi
+
 echo "== real restic round trip (skipped if restic is absent) =="
 if PATH="$ORIG_PATH" command -v restic >/dev/null 2>&1; then
   RREPO="$WORK/realrepo"; RSRC="$WORK/realsrc"; RDST="$WORK/realdst"
