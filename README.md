@@ -51,6 +51,7 @@ curl -fsSL https://get.suite366.ai/install.sh | sudo bash
 | **Sandbox** (`sandbox` namespace) | code-exec stack (`sandbox-api` + on-demand `sandbox-runner` pods, PSS restricted), wired to drive-app via `SANDBOX_API_URL` and a shared `SANDBOX_API_KEY` |
 | **Workbench** (`workbench` namespace) | per-user persistent dev sandbox (terminal + opencode + Firefox desktop): one pod + one PVC + one NetworkPolicy per user, driven by `sandbox-api`; `/wb-desktop/` and `/dav/` routed to the ws port |
 | **Remote storages** (`drive-rclone`) | `rclone rcd` the app drives to list and read the customer's SMB shares and the NFS exports mounted under `/opt/suite366/remote-storage` (chart drive >= 0.13.0); reached by drive-app only, reaches out on TCP 445 only |
+| **Agents' browser vault** (`drive-vaultwarden`) | Vaultwarden where the app keeps the logins its agents' browser signs in with (chart drive >= 0.14.0); the app registers its own accounts, nobody opens it in a browser: no ingress, no web UI, reached by drive-app only. Its tables live in the `vaultwarden` schema of the app's Postgres, so the nightly dump backs it up with the app |
 | **TLS** | self-signed local CA (cert-manager) by default, or **your own certificates** (`TLS_MODE=provided`) |
 | **Backups** | nightly `restic` to an S3 destination, encrypted with a key held only on the box |
 | **DNS** | mDNS/Avahi by default (`*.suite366.local`, no client config), **your own DNS** (`HOST_MODE=dns`), or a public name through Scriptor's proxy *alongside* the LAN ones (`HOST_MODE=proxy`) |
@@ -983,7 +984,7 @@ the run's log. A lock held by a run still going, here or elsewhere, is left alon
 
 | Tag | Content | Why |
 |---|---|---|
-| `postgres` | `pg_dump -Fc` streamed into restic | a *logical* dump, so it restores into a fresh Postgres whose password differs — the normal case after a reinstall |
+| `postgres` | `pg_dump -Fc` streamed into restic | a *logical* dump, so it restores into a fresh Postgres whose password differs — the normal case after a reinstall. It includes the agents' browser vault (schema `vaultwarden`, chart drive >= 0.14.0): app and vault come back from the same instant, and `pg_restore --clean` replaces the empty vault a reinstall creates |
 | `minio` | the object-store PVC directory, **`.minio.sys` / `.rustfs.sys` excluded** | the object directories are self-contained; the system directory is the install's own IAM and disk identity, and restoring one install's over another's root credentials locks you out of the data you just restored |
 | `config` | `/opt/suite366` minus `models/` | `values.yaml`, `llm/.env`, `update.env`, the local CA. The 33+ GiB of model weights re-download |
 | `secrets` | `secret-<app>` and the cert-manager CA secret | see below — this is what decides whether a restore works at all |
