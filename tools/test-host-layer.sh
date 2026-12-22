@@ -334,6 +334,9 @@ contains "juillet : hostPath sous DATA_DIR"           "$V" "path: $JULY/llm-stat
 contains "juillet : VLLM_MODEL_TRANSCRIPTION = celle du profil (Gemma en a une depuis le 25/09)" "$V" 'VLLM_MODEL_TRANSCRIPTION: "Qwen/Qwen3-ASR-1.7B"'
 # Insérée dans le bloc config, juste après l'embedding, pas en fin de fichier.
 check "juillet : la clé suit VLLM_MODEL_EMBEDDING" "$(grep -A1 'VLLM_MODEL_EMBEDDING' "$JULY/values.yaml" | tail -1 | sed 's/ *$//')" '  VLLM_MODEL_TRANSCRIPTION: "Qwen/Qwen3-ASR-1.7B"'
+# L'appel vocal PersonIA : allumé, juste après la transcription, une seule fois.
+check "juillet : PERSONIA_VOICE_CALL_ENABLED suit VLLM_MODEL_TRANSCRIPTION" "$(grep -A1 'VLLM_MODEL_TRANSCRIPTION' "$JULY/values.yaml" | tail -1 | sed 's/ *$//')" '  PERSONIA_VOICE_CALL_ENABLED: "true"'
+check "juillet : PERSONIA_VOICE_CALL_ENABLED une seule fois" "$(grep -c 'PERSONIA_VOICE_CALL_ENABLED' "$JULY/values.yaml")" "1"
 # La licence d'instance et la clé vLLM sont sous secrets: et n'y bougent pas ;
 # APPLIANCE_ADMIN_EMAIL et APPLIANCE_CLAIM_LAN_ONLY ne sont JAMAIS ajoutés à une
 # box qui a déjà sa première organisation (ils ne gatent que l'amorçage d'une
@@ -420,6 +423,13 @@ ROFF="$WORK/rclone-off"; mkdir -p "$ROFF/llm"; cp "$BOX/llm/.env" "$ROFF/llm/.en
 vals_run "$ROFF"
 check    "rclone éteint par l'admin : un seul bloc"   "$(grep -c '^rclone:' "$ROFF/values.yaml")" "1"
 check    "rclone éteint par l'admin : reste éteint, rien d'injecté" "$(sed -n '/^rclone:/,$p' "$ROFF/values.yaml" | tr '\n' '|')" "rclone:|  enabled: false|"
+VOFF="$WORK/voice-off"; mkdir -p "$VOFF/llm"; cp "$BOX/llm/.env" "$VOFF/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$VOFF/llm/profiles.sh"
+sed 's/^  PERSONIA_VOICE_CALL_ENABLED: "true"$/  PERSONIA_VOICE_CALL_ENABLED: "false"/' "$JULY/values.yaml" > "$VOFF/values.yaml"
+check    "appel vocal coupé par l'admin : la fixture est à false" "$(grep -c '^  PERSONIA_VOICE_CALL_ENABLED: "false"$' "$VOFF/values.yaml")" "1"
+v0="$(cat "$VOFF/values.yaml")"; vals_run "$VOFF" --check; rc=$?
+check    "appel vocal coupé par l'admin --check : rien à faire (rc 1)" "$rc" "1"
+vals_run "$VOFF"
+check    "appel vocal coupé par l'admin : reste coupé, fichier intact" "$(cat "$VOFF/values.yaml")" "$v0"
 BRW="$WORK/browser"; mkdir -p "$BRW/llm"; cp "$BOX/llm/.env" "$BRW/llm/.env"; cp "$REPO_ROOT/llm/profiles.sh" "$BRW/llm/profiles.sh"
 printf 'node-ip: 10.99.0.1\nflannel-iface: suite0\ntls-san:\n  - 10.99.0.1\n' > "$BRW/k3s-config.yaml"
 cat > "$BRW/values.yaml" <<'Y'
