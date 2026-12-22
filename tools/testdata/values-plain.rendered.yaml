@@ -94,6 +94,12 @@ config:
   # makes it each organisation's default; switch-model.sh keeps the rows in
   # step with this value on every switch.
   VLLM_MODEL_TRANSCRIPTION: "s"
+  # PersonIA voice call from a DM (suite-366 #1253): a LiveKit room on this box,
+  # speech-to-text through VLLM_MODEL_TRANSCRIPTION above. The call button only
+  # shows on a PersonIA whose "Voice call" switch is on (botConfig.voice.enabled,
+  # off by default); with no transcription model the call is refused with a
+  # message. "false" hides it on this box. Inert on an app that predates it.
+  PERSONIA_VOICE_CALL_ENABLED: "true"
   VLLM_EMBEDDING_DIMENSIONS: "1024"
   # Max context window (tokens) the app advertises for the local model, so
   # prompt assembly / truncation sizes correctly. install.sh substitutes

@@ -2024,6 +2024,11 @@ EOF
 # present. A chart older than 0.11.0 ignores it. Its API address is the node-ip
 # of /etc/rancher/k3s/config.yaml (the stable internal IP); without one the
 # chart reads the `kubernetes` EndpointSlice at upgrade time.
+#
+# And `config.PERSONIA_VOICE_CALL_ENABLED` (PersonIA voice call, suite-366
+# #1253): added "true" right after VLLM_MODEL_TRANSCRIPTION when absent, never
+# edited when present: an admin who set it "false" keeps it off. Inert on an
+# app that predates the call; each PersonIA still has its own switch, off.
 detect_stt_model() { # -> the transcription model the box's profile serves, or empty
   local envf="$DATA_DIR/llm/.env" profiles="$DATA_DIR/llm/profiles.sh" prof model
   [[ -f "$envf" && -f "$profiles" ]] || return 0
@@ -2270,6 +2275,16 @@ if ci is not None:
             if re.match(r"^\s+VLLM_MODEL_EMBEDDING:", lines[k]):
                 at = k + 1
         lines[at:at] = ['  VLLM_MODEL_TRANSCRIPTION: "' + stt + '"']
+        added += 1
+# config.PERSONIA_VOICE_CALL_ENABLED: on when absent, left alone when present.
+ci, cj = region("config")
+if ci is not None:
+    if not any(re.match(r"^\s+PERSONIA_VOICE_CALL_ENABLED:", l) for l in lines[ci:cj]):
+        at = ci + 1
+        for k in range(ci + 1, cj):
+            if re.match(r"^\s+VLLM_MODEL_TRANSCRIPTION:", lines[k]):
+                at = k + 1
+        lines[at:at] = ['  PERSONIA_VOICE_CALL_ENABLED: "true"']
         added += 1
 # onlyoffice.image: the upstream image (any tag) or an older tag of ours moves
 # to ONLYOFFICE_IMAGE -- upstream reinstalls its AI plugin at every pod start.
