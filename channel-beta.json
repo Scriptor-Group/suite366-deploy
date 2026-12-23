@@ -1,8 +1,8 @@
 {
   "channel": "beta",
-  "app_version": "1.42.0-beta.1",
+  "app_version": "1.42.0-beta.2",
   "chart_version": "0.13.1",
-  "serial": "1798034926",
-  "expires": "2027-12-23T14:08:46Z",
-  "notes": "Beta 1.42.0-beta.1"
+  "serial": "1798046032",
+  "expires": "2027-12-23T17:13:52Z",
+  "notes": "Appel vocal d'une PersonIA avec voix de synth\u00e8se dans le navigateur (/call dans son DM). \u00c9teint par d\u00e9faut : ajouter PERSONIA_VOICE_CALL_ENABLED: true (entre guillemets) sous config: dans values.yaml avant d'appliquer, puis activer Appel vocal sur la PersonIA. Contient aussi la 1.43.0 et des migrations de base non r\u00e9versibles."
 }
