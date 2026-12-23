@@ -426,10 +426,14 @@ jobs:
           # are this workflow's jobs, not CI, so they are skipped by name as
           # well — and the names are checked against the file, so a rename
           # fails here instead of silently counting the old job as a check.
-          own_jobs='channel package'
+          # So is `beta` (release-beta.yml): it is dispatched from this branch,
+          # so its check run lands on this commit, and a failed beta says
+          # nothing about the scripts signed here.
+          own_jobs='channel package beta'
           for j in $own_jobs; do
-            grep -qE "^  $j:\$" "$GITHUB_WORKSPACE/.github/workflows/release-channel.yml" \
-              || { echo "::error::job '$j' not found in release-channel.yml — update own_jobs after a rename."; exit 1; }
+            file=release-channel.yml; [[ "$j" != beta ]] || file=release-beta.yml
+            grep -qE "^  $j:\$" "$GITHUB_WORKSPACE/.github/workflows/$file" \
+              || { echo "::error::job '$j' not found in $file — update own_jobs after a rename."; exit 1; }
           done
           runs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
                     --jq '.check_runs[] | [.name, .status, (.conclusion // "-"), (.details_url // "-")] | @tsv' || true)"
@@ -442,7 +446,7 @@ jobs:
               continue
             fi
             case " $own_jobs " in *" $name "*)
-              printf '  skip    %s (a previous release run on this commit: %s %s)\n' "$name" "$status" "$concl"
+              printf '  skip    %s (another release run on this commit: %s %s)\n' "$name" "$status" "$concl"
               continue ;;
             esac
             seen=1
