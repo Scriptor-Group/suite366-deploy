@@ -48,6 +48,14 @@
 #                 the chart reachable (online, or a staged USB package with
 #                 UPDATE_SOURCE=usb).
 #   license show  describe the licence on this box, or say there is none.
+#   channel [show]
+#   channel beta [KEY] | channel stable
+#                 which channel this box follows. `beta` lays an unreleased app
+#                 (a <stable>-beta.N) over the stable channel, on a box that
+#                 holds the beta PUBLIC key (KEY, its base64 line, the first
+#                 time only). `stable` leaves it and forgets the key. Neither
+#                 applies anything: `check` / `apply` do, as ever. See
+#                 overlay_beta.
 #   power shutdown | power reboot
 #                 power the box off / reboot it, orderly (systemd stops k3s
 #                 and the vLLM stack first). What the app's Appliance > Power
@@ -130,6 +138,8 @@
 #                       when absent (every box is strict since 2026-10-13).
 #   PACKAGE_PUBLIC_KEY_NEXT  a second key accepted during a rotation.
 #                   Absent file => every offline package is refused.
+#   BETA_MANIFEST_URL  where channel-beta.json lives (default: raw GitHub, the
+#                   `beta` branch). Only read by a box on the beta channel.
 #   HOOKS_DIR       extension hooks, run at the end of `check` and `apply`
 #                   (default $DATA_DIR/hooks.d) — see run_update_hooks.
 # =============================================================================
@@ -235,12 +245,14 @@ ensure_package_public_key() {
   info "package signing key installed at $PACKAGE_PUBLIC_KEY (this box now requires signed channels)."
   logger -t suite366-update "package signing key installed at $PACKAGE_PUBLIC_KEY" 2>/dev/null || true
 }
-# Verify a detached Ed25519 signature with the key, or with the rotation key.
-verify_sig() { # verify_sig FILE SIGFILE
-  local k
-  for k in "$PACKAGE_PUBLIC_KEY" "$PACKAGE_PUBLIC_KEY_NEXT"; do
+# Verify a detached Ed25519 signature with the key, or with the rotation key —
+# or, when keys are named, with those and nothing else (the beta overlay).
+verify_sig() { # verify_sig FILE SIGFILE [KEYFILE…]
+  local f="$1" sig="$2" k; shift 2
+  [[ $# -gt 0 ]] || set -- "$PACKAGE_PUBLIC_KEY" "$PACKAGE_PUBLIC_KEY_NEXT"
+  for k in "$@"; do
     [[ -s "$k" ]] || continue
-    openssl pkeyutl -verify -rawin -pubin -inkey "$k" -sigfile "$2" -in "$1" >/dev/null 2>&1 && return 0
+    openssl pkeyutl -verify -rawin -pubin -inkey "$k" -sigfile "$sig" -in "$f" >/dev/null 2>&1 && return 0
   done
   return 1
 }
@@ -1531,6 +1543,7 @@ fetch_manifest_online() {
   fi
   remember_manifest_serial "$manifest"
   online_reachable=1
+  overlay_beta
   return 0
 }
 
@@ -1614,6 +1627,151 @@ remember_manifest_serial() { # remember_manifest_serial MANIFEST_TEXT
   local stored; stored="$(cat "$CHANNEL_SERIAL_FILE" 2>/dev/null || echo 0)"
   (( serial > stored )) || return 0
   ( umask 077; printf '%s\n' "$serial" > "$CHANNEL_SERIAL_FILE" )
+}
+
+# --- the beta channel ------------------------------------------------------------
+# An unreleased app on the boxes that asked for it, without a release and
+# without a hand on the cluster. It is an OVERLAY, not a second channel.json:
+# the box reads the stable manifest first, exactly as every other box does, and
+# channel-beta.json may then replace three of its fields — app_version,
+# chart_version, notes — and nothing else.
+#
+# That is what lets it be published without the review a stable roll goes
+# through. It is signed by its OWN key, which only a subscribed box holds, and
+# everything that runs as root on the host (update.sh, backup.sh, the host
+# layer, restic) and the vLLM image still come from the stable manifest, under
+# the release key. Whoever holds the beta key picks which published app the beta
+# boxes run; not what root executes there, and nothing at all on any other box.
+#
+# The version is <the stable app>-beta.N, and that is a rule, not a habit:
+# `sort -V` puts 1.42.0-beta.1 above 1.42.0 and below 1.42.1, so the box takes
+# the beta now and the next stable release later, by itself. (1.43.0-beta.1
+# would sort above 1.43.0 and hold the box back from it.) A beta built on a
+# stable app the channel has moved past is over, and the box is back on stable.
+#
+# Nothing here can take the stable channel away: whatever is wrong with the
+# overlay (unreachable, unsigned, replayed, malformed), it is ignored, with the
+# reason in the log, and the box follows stable.
+UPDATE_CHANNEL_FILE="$PRIVATE_DIR/update-channel"
+BETA_SERIAL_FILE="$PRIVATE_DIR/channel-beta-serial"
+BETA_PUBLIC_KEY="${BETA_PUBLIC_KEY:-$DATA_DIR/package-beta.pub}"
+BETA_MANIFEST_URL="${BETA_MANIFEST_URL:-https://raw.githubusercontent.com/Scriptor-Group/suite366-deploy/beta/channel-beta.json}"
+
+# A root-only file rather than a line in update.env: a re-run of install.sh
+# writes update.env from scratch, and would silently move the box to stable.
+subscribed_channel() { # -> beta | stable
+  local c=""
+  [[ -f "$UPDATE_CHANNEL_FILE" ]] && c="$(head -1 "$UPDATE_CHANNEL_FILE")"
+  if [[ "$c" == "beta" ]]; then printf 'beta\n'; else printf 'stable\n'; fi
+}
+
+overlay_beta() { # after a verified stable manifest: online_app / _chart / _notes / _channel
+  box_channel="$(subscribed_channel)"
+  [[ "$box_channel" == "beta" ]] || return 0
+  online_channel=beta
+  local why="" dir
+  dir="$(mktemp -d)"
+  why="$(fetch_beta_manifest "$dir/beta.json")" || {
+    rm -rf "$dir"
+    warn "beta channel ignored: ${why:-unknown error} — following stable."
+    return 0
+  }
+  local manifest app chart base notes_beta
+  manifest="$(cat "$dir/beta.json")"; rm -rf "$dir"
+  app="$(json_get app_version     <<<"$manifest")"
+  chart="$(json_get chart_version <<<"$manifest")"
+  notes_beta="$(json_get notes    <<<"$manifest")"
+  base="${app%-beta.*}"
+  if [[ "$base" != "$online_app" ]]; then
+    if ver_gt "$online_app" "$base"; then
+      info "beta           : $app is over (stable is at $online_app) — following stable until the next beta."
+    else
+      warn "beta channel ignored: $app is built on $base, which the stable channel has not reached ($online_app) — following stable."
+    fi
+    return 0
+  fi
+  # An older chart than stable's would be a rollback; the same one is the norm.
+  if [[ -n "$chart" && "$chart" != "$online_chart" ]]; then
+    if ver_gt "$chart" "$online_chart"; then online_chart="$chart"
+    else info "beta           : chart $chart is older than stable's, keeping $online_chart."; fi
+  fi
+  online_app="$app"
+  online_notes="${notes_beta:-Beta $app}"
+  info "beta           : signature verified, app $app"
+}
+
+# Fetch and verify; every refusal is one line on stdout and a non-zero status.
+fetch_beta_manifest() { # fetch_beta_manifest DEST
+  local dest="$1" m
+  # check_manifest_freshness and remember_manifest_serial work on whatever these
+  # two name: the beta has its own serial, so that a beta signed after the last
+  # stable roll does not make the stable manifest look like a replay.
+  local CHANNEL_SERIAL_FILE="$BETA_SERIAL_FILE" online_error=""
+  [[ -s "$BETA_PUBLIC_KEY" ]] || { echo "no beta key on this box ($BETA_PUBLIC_KEY)"; return 1; }
+  if ! curl -fsSL -m 20 "$BETA_MANIFEST_URL" -o "$dest" 2>/dev/null || [[ ! -s "$dest" ]]; then
+    echo "manifest unreachable ($BETA_MANIFEST_URL)"; return 1
+  fi
+  if ! curl -fsSL -m 20 "$BETA_MANIFEST_URL.sig" -o "$dest.sig" 2>/dev/null || [[ ! -s "$dest.sig" ]]; then
+    echo "signature unavailable ($BETA_MANIFEST_URL.sig)"; return 1
+  fi
+  verify_sig "$dest" "$dest.sig" "$BETA_PUBLIC_KEY" \
+    || { echo "signature INVALID — not signed by the beta key this box holds"; return 1; }
+  m="$(cat "$dest")"
+  [[ "$(json_get channel <<<"$m")" == "beta" ]] || { echo "not a beta manifest"; return 1; }
+  [[ -n "$(json_get serial <<<"$m")" && -n "$(json_get expires <<<"$m")" ]] \
+    || { echo "manifest carries no serial or no expiry"; return 1; }
+  check_manifest_freshness "$m" || { echo "$online_error"; return 1; }
+  [[ "$(json_get app_version <<<"$m")" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]{1,4}$ ]] \
+    || { echo "app_version is not a <stable>-beta.N"; return 1; }
+  local chart; chart="$(json_get chart_version <<<"$m")"
+  [[ -z "$chart" ]] || valid_version "$chart" || { echo "malformed chart_version"; return 1; }
+  remember_manifest_serial "$m"
+}
+
+do_channel() { # do_channel show | beta [KEY] | stable
+  local was; was="$(subscribed_channel)"
+  case "${1:-show}" in
+    show)
+      log "This box follows the $was channel." ;;
+    beta)
+      [[ -z "${2:-}" ]] || install_beta_key "$2"
+      [[ -s "$BETA_PUBLIC_KEY" ]] \
+        || die "this box does not hold the beta key. First time: update.sh channel beta <the key's base64 line>"
+      ensure_updates_dir
+      ( umask 077; printf 'beta\n' > "$UPDATE_CHANNEL_FILE" )
+      logger -t suite366-update "channel: $was -> beta" 2>/dev/null || true
+      log "This box follows the beta channel."
+      warn "A beta runs its database migrations, and going back to stable does not undo them."
+      info "Next: sudo $DATA_DIR/update.sh check, then apply (or the app's update page)." ;;
+    stable)
+      # The key goes too: a box on stable trusts the release key and no other.
+      rm -f "$UPDATE_CHANNEL_FILE" "$BETA_PUBLIC_KEY"
+      logger -t suite366-update "channel: $was -> stable" 2>/dev/null || true
+      log "This box follows the stable channel."
+      info "Next: sudo $DATA_DIR/update.sh check, then apply: a box still on a beta is offered the stable app." ;;
+    *)
+      die "usage: update.sh channel [show] | channel beta [KEY] | channel stable" ;;
+  esac
+}
+
+install_beta_key() { # install_beta_key BASE64LINE
+  local key="$1" tmp
+  # The one line between the PEM markers of an Ed25519 public key.
+  [[ "$key" =~ ^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$ ]] \
+    || die "that is not an Ed25519 public key (expected the 60-character line starting with MCowBQYDK2VwAyEA)."
+  ensure_package_public_key
+  # One key for both channels would hand whoever publishes a beta the whole
+  # fleet: the reason the beta has its own.
+  if grep -qF -- "$key" "$PACKAGE_PUBLIC_KEY" "$PACKAGE_PUBLIC_KEY_NEXT" 2>/dev/null; then
+    die "that is the release key: the beta channel has its own."
+  fi
+  tmp="$(mktemp)"
+  printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$key" > "$tmp"
+  if ! openssl pkey -pubin -in "$tmp" -noout 2>/dev/null; then
+    rm -f "$tmp"; die "openssl does not read that key."
+  fi
+  chmod 0644 "$tmp"; mv -f "$tmp" "$BETA_PUBLIC_KEY"
+  info "beta key installed at $BETA_PUBLIC_KEY."
 }
 
 # --- Target state: source 2, a staged offline package --------------------------
@@ -1721,6 +1879,16 @@ compute_diffs() {
   # lowering a number is not something a fleet should follow automatically.
   if ver_gt "$want_chart" "$cur_chart" && [[ -n "$cur_chart" ]]; then chart_diff=1; fi
   if ver_gt "$want_app"  "$cur_app"  && [[ -n "$cur_app"  ]]; then app_diff=1; fi
+  # The one step back that is offered: a box that left the beta channel, still
+  # on <stable>-beta.N, back to <stable>. Someone asked for it (`channel
+  # stable`), and without it the box would sit on the beta until the next
+  # release. Never on a box that follows beta: there, a beta manifest that is
+  # briefly unreachable must not read as an update to stable.
+  local leaving_beta=0
+  if [[ "${box_channel:-stable}" == "stable" && "$UPDATE_SOURCE" == "online" \
+        && -n "$want_app" && "$cur_app" == "$want_app"-beta.* ]]; then
+    app_diff=1; leaving_beta=1
+  fi
   # The vLLM image is a tag, not a version: `cu130-nightly` does not order, so
   # difference is the only signal available and a change is always a roll.
   if [[ -n "$want_vllm" && -n "$cur_vllm" && "$cur_vllm" != "$want_vllm" ]]; then vllm_diff=1; fi
@@ -1746,7 +1914,7 @@ compute_diffs() {
   if [[ -n "$cur_chart" ]] && ver_gt "$cur_chart" "$want_chart"; then
     behind="chart $want_chart < $cur_chart"
   fi
-  if [[ -n "$cur_app" ]] && ver_gt "$cur_app" "$want_app"; then
+  if [[ -n "$cur_app" && "$leaving_beta" == 0 ]] && ver_gt "$cur_app" "$want_app"; then
     behind="${behind:+$behind; }app $want_app < $cur_app"
   fi
   if [[ -n "$behind" ]]; then
@@ -1756,7 +1924,7 @@ compute_diffs() {
   # One-line human summary of what's available.
   local parts=()
   [[ "$chart_diff" == 1 ]] && parts+=("chart ${cur_chart:-?} -> $want_chart")
-  [[ "$app_diff"   == 1 ]] && parts+=("app ${cur_app:-?} -> $want_app")
+  [[ "$app_diff"   == 1 ]] && parts+=("app ${cur_app:-?} -> $want_app$( [[ "$leaving_beta" == 1 ]] && printf ' (leaving beta)' || true )")
   [[ "$vllm_diff"  == 1 ]] && parts+=("vLLM image -> $want_vllm")
   [[ "$host_diff"  == 1 ]] && parts+=("host layer (model switch, transcription) -> ${want_host:0:12}")
   [[ "$values_diff" == 1 ]] && parts+=("configuration (values.yaml: bridges, workbench, agents' browser, OnlyOffice image)")
@@ -4641,6 +4809,9 @@ case "$MODE" in
   license)
     do_license "${2:-}" "${3:-}"
     ;;
+  channel)
+    do_channel "${2:-show}" "${3:-}"
+    ;;
   power)
     do_power "${2:-}"
     ;;
@@ -4663,6 +4834,6 @@ case "$MODE" in
     converge_public_ingress_env
     ;;
   *)
-    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | power shutdown|reboot | host-facts | dns-upstream | dns-fallback | browser-egress consume-trigger|refresh|show | public-ingress)"
+    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | channel [show|beta [KEY]|stable] | power shutdown|reboot | host-facts | dns-upstream | dns-fallback | browser-egress consume-trigger|refresh|show | public-ingress)"
     ;;
 esac

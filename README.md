@@ -871,6 +871,8 @@ update.sh                             update checker/applier (check | apply | sc
 tools/build-offline-package.sh        build a SIGNED offline update package for an air-gapped appliance
 tools/sign-channel.sh                 pin updater_sha256 + sign channel.json (run on every channel bump)
 tools/gen-package-key.sh              generate the Ed25519 keypair that signs packages AND channels
+tools/sign-beta.sh                    write + sign channel-beta.json (the beta overlay, its own key)
+tools/check-published.sh              are an app version's images and a chart on the registry?
 tools/sync-vllm-db-block.sh           copy the shared vllm-db block from lib/ into update.sh and backup.sh (they cannot source lib/)
 tools/test-package-verify.sh          self-test: real signatures, real tampering, no hardware
 uninstall.sh                          clean uninstaller — reverses install.sh (systemd units, vLLM stack, k3s, DATA_DIR, …)
@@ -1286,6 +1288,32 @@ By default each box polls the `channel.json` shipped in this repo, so it tracks
 the releases published here. Point a box at a manifest you control with
 `MANIFEST_URL=…`, or get a push notification by setting `UPDATE_WEBHOOK=…`
 (env vars honored at install time, persisted to `/opt/suite366/update.env`).
+
+**The beta channel** puts an app version that is not released yet on the boxes
+that ask for it. It is an overlay: the box reads the stable manifest like any
+other, then `channel-beta.json` (on the `beta` branch) may replace the app
+version, the chart version and the notes. The scripts root runs and the vLLM
+image always come from the stable manifest. The overlay is signed with its own
+key, which only a subscribed box holds, so publishing a beta needs neither the
+release key nor its approval.
+
+```bash
+sudo /opt/suite366/update.sh channel beta <key>   # the key: first time only
+sudo /opt/suite366/update.sh check                # then apply, here or in the app
+sudo /opt/suite366/update.sh channel stable       # leave; the next apply goes back
+```
+
+To publish one: build the images from the branch with `Publish Public Image`
+(suite-366) under `<stable app>-beta.N`, `latest` unchecked, then run the
+`Release beta` workflow here with the same version. The number is relative to the
+app the stable channel runs *now*: `1.42.0-beta.1` sorts between 1.42.0 and
+1.42.1, so the next stable release replaces it by itself, **including when that
+release does not contain the change being tried**. Publish a new beta on top of it
+to keep trying.
+
+A beta that is unreachable, badly signed or malformed is ignored, and the box
+follows stable. Keep it to boxes you can afford to reinstall: a beta runs its
+database migrations, and leaving the channel does not undo them.
 
 **Running your own fleet?** Host a `channel.json` anywhere reachable over HTTPS
 (a fork's raw URL, an object store, an internal web server) and set

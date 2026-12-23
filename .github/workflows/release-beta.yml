@@ -1,0 +1,144 @@
+name: Release beta
+
+# Put an unreleased app on the boxes that follow the beta channel.
+#
+#   1. suite-366, "Publish Public Image" on the branch to try:
+#      version = <the stable app>-beta.N, "latest" UNCHECKED.
+#   2. This workflow, with the same version.
+#   3. On a beta box: update.sh check, then apply (or the app's update page).
+#
+# No approval, unlike release-channel.yml, and that is only acceptable because
+# of what this job cannot do (update.sh, overlay_beta):
+#   - channel-beta.json names an app, a chart and a note. The scripts every box
+#     runs as root and the vLLM image stay pinned by the stable channel.json.
+#   - it is signed by its own key. Only a box someone subscribed holds the
+#     public half; every other box would refuse the signature.
+#   - it is pushed to the `beta` branch, never to the default one: a beta can
+#     neither change what a fresh install gets, nor move the tip under a stable
+#     release that is waiting for its approval.
+#
+# The `release-beta` environment holds PACKAGE_BETA_PRIVATE_KEY_PEM and must be
+# restricted to the default branch (Settings > Environments > release-beta >
+# Deployment branches): without that, a workflow on any branch could read the key.
+#
+# As in release-channel.yml: no `${{ }}` inside a `run:` block, there is a
+# private key on disk.
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: '<the stable app>-beta.N, already published by suite-366 (Publish Public Image)'
+        required: true
+      chart_version:
+        description: 'Chart to run it on (blank = the stable one)'
+        required: false
+        default: ''
+      notes:
+        description: 'What the admin UI shows before Apply. No double quotes.'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Sign and verify, publish nothing'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  beta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-beta
+    # Its own group: a stable release waiting for its approval holds
+    # `release-channel` for as long as nobody answers.
+    concurrency:
+      group: release-beta
+      cancel-in-progress: false
+    permissions:
+      contents: write   # push the `beta` branch
+    env:
+      APP: ${{ inputs.app_version }}
+      CHART: ${{ inputs.chart_version }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - name: this run is on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" == "$DEFAULT_BRANCH" ]] || {
+            echo "::error::run it on $DEFAULT_BRANCH, not $GITHUB_REF_NAME: the stable channel.json and the rules are read from there."
+            exit 1
+          }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: the beta channel self-test passes
+        run: ./tools/test-beta-channel.sh
+
+      - name: read the published beta
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/prev"
+          # Told apart on purpose: no branch yet is the first beta, a fetch that
+          # fails is not, and would publish without the "newer than" check.
+          rc=0; git ls-remote --exit-code origin refs/heads/beta >/dev/null || rc=$?
+          case "$rc" in
+            0) git fetch --depth 1 origin '+refs/heads/beta:refs/remotes/origin/beta'
+               git show origin/beta:channel-beta.json > "$RUNNER_TEMP/prev/channel-beta.json"
+               cat "$RUNNER_TEMP/prev/channel-beta.json" ;;
+            2) echo "no beta published yet" ;;
+            *) echo "::error::cannot reach the repository (git ls-remote: $rc)"; exit 1 ;;
+          esac
+
+      - name: write and sign channel-beta.json
+        env:
+          PACKAGE_BETA_PRIVATE_KEY_PEM: ${{ secrets.PACKAGE_BETA_PRIVATE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          [[ -n "${PACKAGE_BETA_PRIVATE_KEY_PEM:-}" ]] || {
+            echo "::error::secret PACKAGE_BETA_PRIVATE_KEY_PEM is not set on the release-beta environment"
+            exit 1
+          }
+          key="$RUNNER_TEMP/beta.key"
+          trap 'shred -u "$key" 2>/dev/null || true' EXIT
+          ( umask 077; printf '%s\n' "$PACKAGE_BETA_PRIVATE_KEY_PEM" > "$key" )
+          args=(--app "$APP" --chart "$CHART" --notes "$NOTES" --out "$RUNNER_TEMP/out")
+          [[ ! -s "$RUNNER_TEMP/prev/channel-beta.json" ]] || args+=(--previous "$RUNNER_TEMP/prev/channel-beta.json")
+          PACKAGE_BETA_PRIVATE_KEY="$key" tools/sign-beta.sh "${args[@]}"
+          cat "$RUNNER_TEMP/out/channel-beta.json"
+
+      - name: the images and the chart are published
+        run: |
+          set -euo pipefail
+          chart="$(sed -n 's/.*"chart_version": "\([^"]*\)".*/\1/p' "$RUNNER_TEMP/out/channel-beta.json")"
+          tools/check-published.sh "$APP" "$chart" || {
+            echo "::error::something this beta names is not on the registry. Run Publish Public Image (suite-366) with version $APP first."
+            exit 1
+          }
+
+      - name: push the beta branch
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # A commit made of these two files only, on top of the previous beta.
+          # --no-filters: the signature covers exact bytes. No --force: the
+          # concurrency group makes this the only writer.
+          json="$(git hash-object -w --no-filters "$RUNNER_TEMP/out/channel-beta.json")"
+          sig="$(git hash-object -w --no-filters "$RUNNER_TEMP/out/channel-beta.json.sig")"
+          tree="$(printf '100644 blob %s\tchannel-beta.json\n100644 blob %s\tchannel-beta.json.sig\n' "$json" "$sig" | git mktree)"
+          parent=()
+          if git rev-parse -q --verify origin/beta >/dev/null; then parent=(-p origin/beta); fi
+          commit="$(git commit-tree "$tree" "${parent[@]}" -m "chore(beta): app $APP" \
+            -m "Published by .github/workflows/release-beta.yml, run $GITHUB_RUN_ID, for $GITHUB_ACTOR.")"
+          git push origin "$commit:refs/heads/beta"
+          {
+            echo "### Beta $APP published"
+            echo
+            echo "On a beta box: \`sudo /opt/suite366/update.sh check\`, then Apply in the app."
+            echo "raw.githubusercontent caches for up to five minutes."
+          } >> "$GITHUB_STEP_SUMMARY"
