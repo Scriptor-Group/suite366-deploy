@@ -1,8 +1,8 @@
 {
   "channel": "beta",
-  "app_version": "1.42.0-beta.2",
+  "app_version": "1.42.0-beta.3",
   "chart_version": "0.13.1",
-  "serial": "1798046032",
-  "expires": "2027-12-23T17:13:52Z",
-  "notes": "Appel vocal d'une PersonIA avec voix de synth\u00e8se dans le navigateur (/call dans son DM). \u00c9teint par d\u00e9faut : ajouter PERSONIA_VOICE_CALL_ENABLED: true (entre guillemets) sous config: dans values.yaml avant d'appliquer, puis activer Appel vocal sur la PersonIA. Contient aussi la 1.43.0 et des migrations de base non r\u00e9versibles."
+  "serial": "1798050645",
+  "expires": "2027-12-23T18:30:45Z",
+  "notes": "Appel vocal d'une PersonIA (/call dans son DM) : la voix parle maintenant fran\u00e7ais, anglais ou espagnol, selon la langue de l'appelant. Premier appel dans une langue : environ 230 Mo \u00e0 t\u00e9l\u00e9charger. \u00c9teint par d\u00e9faut : ajouter PERSONIA_VOICE_CALL_ENABLED: true (entre guillemets) sous config: dans values.yaml avant d'appliquer, puis activer Appel vocal sur la PersonIA. Contient aussi la 1.43.0 et des migrations de base non r\u00e9versibles."
 }
