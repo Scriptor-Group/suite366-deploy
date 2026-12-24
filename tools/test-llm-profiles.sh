@@ -42,6 +42,32 @@ head_ "llm/profiles.sh"
 source "$REPO_ROOT/llm/profiles.sh"
 
 check "les sept profils sont déclarés" "$LLM_PROFILES" "qwen27b rallm qwen4 orcasaq orcasaq-batch flash-next gemma"
+# Le défaut d'une box neuve et la pastille « déprécié » (24/12/2026) : deux profils
+# courants, les cinq autres dépréciés mais toujours servis.
+check "le profil par défaut est qwen4" "$LLM_PROFILE_DEFAULT" "qwen4"
+current=""; for p in $LLM_PROFILES; do llm_profile_deprecated "$p" || current="$current$p "; done
+check "les profils non dépréciés" "$current" "qwen4 orcasaq-batch "
+for p in $LLM_PROFILES_DEPRECATED; do
+  if llm_profile_known "$p"; then ok "déprécié mais toujours servi : $p"; else ko "déprécié mais toujours servi : $p"; fi
+done
+
+# lib/config.sh : LLM_PROFILE explicite, sinon ce que la box sert déjà, sinon le défaut.
+# Relancer install.sh ne doit jamais changer le modèle d'une box en service.
+CFG="$(mktemp -d)"; mkdir -p "$CFG/llm"
+cfg_profile() { # cfg_profile [VAR=VALEUR…] -> le profil que l'installeur retient
+  env -u LLM_PROFILE -u LLM_MODEL "$@" DATA_DIR="$CFG" SCRIPT_DIR="$REPO_ROOT" bash -c '
+    set -euo pipefail
+    die() { echo "die: $*"; exit 1; }
+    source "$SCRIPT_DIR/lib/config.sh"; printf "%s %s" "$LLM_PROFILE" "$LLM_MODEL"' 2>&1
+}
+check "install : box neuve ⇒ qwen4" "$(cfg_profile)" "qwen4 Qwen/Qwen4-35B-A3B-FP8"
+printf 'LLM_PROFILE=qwen27b\nLLM_MODEL=nvidia/Qwen3.8-27B-NVFP4\n' > "$CFG/llm/.env"
+check "install relancé : la box garde qwen27b" "$(cfg_profile)" "qwen27b nvidia/Qwen3.8-27B-NVFP4"
+check "install relancé : LLM_PROFILE explicite gagne" "$(cfg_profile LLM_PROFILE=orcasaq-batch)" "orcasaq-batch orcarouter/OrcaSAQ-2-27B"
+printf 'LLM_MODEL=nvidia/Gemma-4-26B-A4B-NVFP4\n' > "$CFG/llm/.env"
+check "install relancé : .env d'avant les profils, retrouvé par son modèle" "$(cfg_profile)" "gemma nvidia/Gemma-4-26B-A4B-NVFP4"
+rm -rf "$CFG"
+
 for p in qwen27b rallm qwen4 orcasaq orcasaq-batch flash-next gemma; do
   if llm_profile_known "$p"; then ok "profil connu : $p"; else ko "profil connu : $p"; fi
 done
@@ -610,6 +636,9 @@ contains "list : les quatre profils"     "$l" "qwen27b"
 contains "list : rallm listé avec son modèle" "$l" "rallm         Devanaai/RaLLM-v2.4-NVFP4"
 contains "list : orcasaq listé avec sa transcription" "$l" "orcasaq"
 contains "list : marque l'actif"         "$l" "*flash-next"
+contains "list : qwen4 marqué par défaut" "$(grep -F 'Qwen/Qwen4-35B-A3B-FP8' <<<"$l")" "[default]"
+contains "list : qwen27b marqué déprécié" "$(grep -F 'nvidia/Qwen3.8-27B-NVFP4' <<<"$l")" "[deprecated]"
+absent   "list : orcasaq-batch pas déprécié" "$(grep -F 'orcasaq-batch' <<<"$l")" "[deprecated]"
 s_="$(sw status)"
 contains "status : lit le profil de .env" "$s_" "profile        flash-next"
 contains "status : lit les valeurs du chart" "$s_" "chart values   nvidia/Qwen3.8-Flash-Next-NVFP4"
@@ -801,6 +830,8 @@ if python3 -m json.tool "$STATE" >/dev/null 2>&1; then ok "state.json est du JSO
 probe() { python3 -c "import json,sys; d=json.load(open('$STATE')); print($1)" 2>/dev/null; }
 check "state : profil actif"           "$(probe 'd["active"]')" "qwen27b"
 check "state : les sept profils"       "$(probe 'len(d["profiles"])')" "7"
+# La pastille de l'app : un booléen par profil, faux pour les deux profils courants.
+check "state : profils sans pastille « déprécié »" "$(probe '[p["key"] for p in d["profiles"] if p["deprecated"] is False]')" "['qwen4', 'orcasaq-batch']"
 # La carte de RaLLM dans l'app : son modèle, la fenêtre de qwen27b, et un checkpoint
 # qui n'est PAS sur ce disque (seul celui de qwen27b y est) — 22 Go à télécharger.
 check "state : rallm publie son modèle" "$(probe '[p for p in d["profiles"] if p["key"]=="rallm"][0]["model"]')" "Devanaai/RaLLM-v2.4-NVFP4"

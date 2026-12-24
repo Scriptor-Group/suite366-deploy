@@ -111,6 +111,40 @@ apply_vllm_sysctl() { # apply_vllm_sysctl [SWAPPINESS]  (empty = restore default
   sysctl -q -w "vm.swappiness=$want" >/dev/null 2>&1 || true
 }
 
+# The checkpoint, before the stack starts, for the profiles whose recipe
+# downloads its own (LLM_P_PREFETCH: qwen4, the default, and flash-next).
+# Downloaded inside the engine, it runs against the compose healthcheck: ~70
+# minutes, after which the engine is unhealthy, `docker compose up` fails on
+# its dependents and the install stops there. 57 GB needs ~14 MB/s to make it.
+# Here it has no deadline and resumes where a previous try stopped. The same
+# throwaway container as switch-model.sh prefetch_checkpoint, which cannot be
+# called instead: it drives a running engine and the app's switch status.
+# A failure is not fatal: the engine tries again by itself when it starts.
+prefetch_profile_checkpoint() {
+  [[ "$LLM_P_PREFETCH" == "1" ]] || return 0
+  if ! docker image inspect "$VLLM_LLM_IMAGE" >/dev/null 2>&1; then
+    log "Pulling $VLLM_LLM_IMAGE (the $LLM_PROFILE engine)"
+    docker pull -q "$VLLM_LLM_IMAGE" >/dev/null || die "docker pull $VLLM_LLM_IMAGE failed."
+  fi
+  log "Fetching the $LLM_MODEL checkpoint, unless it is complete on disk (~${LLM_P_DISK_GB} GB the first time)"
+  docker rm -f suite366-llm-prefetch >/dev/null 2>&1 || true
+  # The token through docker's environment (-e NAME), never on its argv.
+  if HUGGING_FACE_HUB_TOKEN="${HF_TOKEN:-}" docker run --rm --name suite366-llm-prefetch \
+      -e HUGGING_FACE_HUB_TOKEN -e HF_HUB_DISABLE_TELEMETRY=1 -e HF_HUB_DISABLE_PROGRESS_BARS=1 \
+      -e LLM_DOWNLOAD_ONLY=1 \
+      -e LLM_PROFILE="$LLM_PROFILE" -e LLM_MODEL="$LLM_MODEL" \
+      -e LLM_MAX_MODEL_LEN="$LLM_MAX_MODEL_LEN" -e LLM_MAX_NUM_SEQS="$LLM_MAX_NUM_SEQS" \
+      -e LLM_GPU_MEM_UTIL="$LLM_GPU_MEM_UTIL" \
+      -v "$MODELS_DIR:/root/.cache/huggingface" \
+      -v "$DATA_DIR/llm/serve-llm.sh:/app/serve-llm.sh:ro" \
+      -v "$DATA_DIR/llm/hf-offline.sh:/app/hf-offline.sh:ro" \
+      --entrypoint /bin/bash "$VLLM_LLM_IMAGE" /app/serve-llm.sh; then
+    info "checkpoint $LLM_MODEL complete on disk."
+  else
+    warn "The $LLM_MODEL download did not finish — the engine resumes it when it starts."
+  fi
+}
+
 # --- 2. vLLM stack (Docker host) --------------------------------------------
 deploy_vllm() {
   log "vLLM ×2 + nginx proxy (Docker host, Blackwell GPU)"
@@ -185,6 +219,8 @@ EOF
   # before the CDI refresh gets it without a reinstall.
   CDI_SPEC="$CDI_SPEC" "$DATA_DIR/switch-model.sh" install-vllm-unit \
     || die "could not write suite366-vllm.service."
+  prefetch_profile_checkpoint
+
   # The unit is oneshot + RemainAfterExit: once active, `start` is a no-op, so a
   # re-run that changed .env (e.g. a new VLLM_API_KEY) would leave the running
   # containers on the stale config. Recreate them only when the config actually

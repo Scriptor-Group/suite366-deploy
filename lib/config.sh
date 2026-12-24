@@ -145,24 +145,25 @@ SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-sandbox}"
 RELEASE="${RELEASE:-drive}"
 
 # --- Generative model: one of the measured profiles --------------------------
-# The appliance can serve six models and switch between them without a
+# The appliance can serve seven profiles and switch between them without a
 # reinstall. LLM_PROFILE picks one; llm/profiles.sh holds the whole recipe
 # (model id, image, memory budgets, context window) and llm/serve-llm.sh the
 # vLLM flags. `switch-model.sh` changes it on a running box.
 #
-#   qwen27b     dense 27B NVFP4 — 262k context, ~20 t/s, real headroom
-#   rallm       the same 27B fine-tuned by Devana for the Suite 366 assistant
-#               (tool use) — same context, speed and memory as qwen27b
-#   qwen4       MoE 35B-A3B FP8 — 262k context, ~40 t/s, light reasoning for
-#               agents, 7-8 GiB of headroom, vLLM's own Qwen4 image
-#   orcasaq     dense 27B EXL3  — 262k context, ~38 t/s, 12 GB of weights
-#   flash-next  MoE 176B-A6B    — 131k context, ~30 t/s, runs at the memory wall
-#   gemma       MoE 26B-A4B     — 262k context, ~30 t/s, what the appliance shipped with
+#   qwen4          MoE 35B-A3B FP8 — 262k context, ~40 t/s, light reasoning for
+#                  agents, 7-8 GiB of headroom, vLLM's own Qwen4 image (default)
+#   orcasaq-batch  dense 27B EXL3 ALONE on the box — 8 parallel requests of
+#                  262k, no embeddings, no transcription
+#   Deprecated (still served, one `switch-model.sh` away):
+#   qwen27b        dense 27B NVFP4 — 262k context, ~20 t/s, real headroom
+#   rallm          the same 27B fine-tuned by Devana for the Suite 366 assistant
+#                  (tool use) — same context, speed and memory as qwen27b
+#   orcasaq        dense 27B EXL3  — 262k context, ~38 t/s, 12 GB of weights
+#   flash-next     MoE 176B-A6B    — 131k context, ~30 t/s, runs at the memory wall
+#   gemma          MoE 26B-A4B     — 262k context, ~30 t/s, what the appliance shipped with
 #
-# Default qwen27b: measured headroom. Flash-Next is faster and stronger but
-# sits at 117/121 GiB with 7-10 GiB of swap in use. All remain one
-# `switch-model.sh` away — see README "Choosing a model".
-LLM_PROFILE="${LLM_PROFILE:-qwen27b}"
+# The default lives in llm/profiles.sh (LLM_PROFILE_DEFAULT) and is resolved
+# below, once that table is loaded — see README "Choosing a model".
 EMBED_MODEL="${EMBED_MODEL:-Qwen/Qwen3-VL-Embedding-8B}"
 # vLLM image: MUST be arm64 + validated for Blackwell GB10/sm_121. Default is
 # the UNIFIED image CI publishes from llm/unified/Dockerfile — the official
@@ -201,6 +202,26 @@ load_llm_profiles() {
   source "$tmp"; rm -f "$tmp"
 }
 load_llm_profiles
+
+# An explicit LLM_PROFILE wins, then the profile this box ALREADY serves, then
+# the default for a fresh box. The middle step is what keeps a re-run harmless:
+# deploy_vllm rewrites llm/.env whole, so without it running install.sh again
+# would move the box to the default model — a 57 GB download and another engine
+# nobody asked for. A .env from before the profiles names only the model.
+installed_llm_profile() { # -> the profile llm/.env serves; empty on a fresh box
+  local envf="${DATA_DIR:-/opt/suite366}/llm/.env" prof="" model p
+  [[ -f "$envf" ]] || return 0
+  prof="$(sed -n 's/^LLM_PROFILE=//p' "$envf" 2>/dev/null | head -1)"
+  if [[ -z "$prof" ]]; then
+    model="$(sed -n 's/^LLM_MODEL=//p' "$envf" 2>/dev/null | head -1)"
+    for p in $LLM_PROFILES; do
+      if ( llm_profile_apply "$p" base tag && [[ "$LLM_P_MODEL" == "$model" ]] ); then prof="$p"; break; fi
+    done
+  fi
+  if [[ -n "$prof" ]] && llm_profile_known "$prof"; then printf '%s' "$prof"; fi
+}
+LLM_PROFILE="${LLM_PROFILE:-$(installed_llm_profile)}"
+LLM_PROFILE="${LLM_PROFILE:-$LLM_PROFILE_DEFAULT}"
 llm_profile_known "$LLM_PROFILE" \
   || die "Unknown LLM_PROFILE '$LLM_PROFILE'. Known profiles: $LLM_PROFILES."
 VLLM_IMAGE="${VLLM_IMAGE:-ghcr.io/scriptor-group/suite-366-vllm:v0.30.0-u1}"

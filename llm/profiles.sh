@@ -30,6 +30,20 @@ llm_profile_known() { # llm_profile_known KEY
   case " $LLM_PROFILES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
+# What a FRESH box serves when nobody names a profile (qwen27b until
+# 2026-12-24). A box that already runs one keeps it, including when install.sh
+# is run again on it: lib/config.sh reads llm/.env before it reads this.
+# shellcheck disable=SC2034  # read by lib/config.sh and switch-model.sh
+LLM_PROFILE_DEFAULT="qwen4"
+
+# Deprecated: still served, still one switch away, supported on the boxes that
+# run them — but not what a box should be moved to. The app shows a badge on
+# them (state.json `deprecated`, switch-model.sh) and `list` says so.
+LLM_PROFILES_DEPRECATED="qwen27b rallm orcasaq flash-next gemma"
+llm_profile_deprecated() { # llm_profile_deprecated KEY
+  case " $LLM_PROFILES_DEPRECATED " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
 # --- Embeddings ----------------------------------------------------------------
 # The second vLLM, Qwen3-VL-Embedding-8B in pooling mode on /v1/embeddings: what
 # the app's document search and knowledge indexing call. ~20 GiB resident

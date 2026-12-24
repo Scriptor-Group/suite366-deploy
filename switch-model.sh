@@ -633,13 +633,15 @@ publish_state() { # publish_state [SWITCH_STATUS] [TARGET] [MESSAGE]
         # "needs_build" is what the UI warns about: a switch that compiles first.
         if needs_build; then nb=true; fi
         # "embed": false is what lets the card say the profile runs alone
-        # (no document search) before the admin clicks.
-        printf '%s\n    {"key": %s, "model": %s, "summary": %s, "context_window": %s, "needs_build": %s, "downloaded": %s, "stt_model": %s, "embed": %s}' \
+        # (no document search) before the admin clicks. "deprecated" puts the
+        # badge on the card; the profile stays selectable.
+        printf '%s\n    {"key": %s, "model": %s, "summary": %s, "context_window": %s, "needs_build": %s, "downloaded": %s, "stt_model": %s, "embed": %s, "deprecated": %s}' \
           "$( [[ "$first" == 1 ]] && printf '' || printf ',' )" \
           "$(json_str "$p")" "$(json_str "$LLM_P_MODEL")" "$(json_str "$(llm_profile_summary "$p")")" \
           "$LLM_P_CONTEXT_WINDOW" \
           "$nb" "$dl" \
-          "$(json_str "$LLM_P_STT_MODEL")" "$( [[ "$LLM_P_EMBED" == "1" ]] && printf true || printf false )" )
+          "$(json_str "$LLM_P_STT_MODEL")" "$( [[ "$LLM_P_EMBED" == "1" ]] && printf true || printf false )" \
+          "$(if llm_profile_deprecated "$p"; then printf true; else printf false; fi)" )
       first=0
     done
     printf '\n  ]\n}\n'
@@ -874,7 +876,9 @@ case "$TARGET" in
     for p in $LLM_PROFILES; do
       ( llm_profile_apply "$p" "$ENGINE_IMAGE" "$FLASH_NEXT_IMAGE"
         mark=' '; if [[ "$p" == "$CUR_PROFILE" ]]; then mark='*'; fi
-        printf '%s%-13s %-34s %s%s\n' "$mark" "$p" "$LLM_P_MODEL" "$(llm_profile_summary "$p")" \
+        note=''; if llm_profile_deprecated "$p"; then note='[deprecated] '; fi
+        if [[ "$p" == "$LLM_PROFILE_DEFAULT" ]]; then note='[default] '; fi
+        printf '%s%-13s %-34s %s%s%s\n' "$mark" "$p" "$LLM_P_MODEL" "$note" "$(llm_profile_summary "$p")" \
           "${LLM_P_STT_MODEL:+ — with transcription ($LLM_P_STT_MODEL)}" )
     done
     printf '\n(* = active)  switch with: %s <profile>\n' "$0"

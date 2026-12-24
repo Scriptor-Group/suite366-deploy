@@ -89,5 +89,28 @@ contains "install-vllm-unit still runs too"           "$out" "switch-model insta
 order="$(grep -oE 'switch-model (install-units|install-vllm-unit) OK' <<<"$out" | awk '{print $2}' | tr '\n' ' ')"
 contains "  …both after .env is written"             "$order" "install-units"
 
+# qwen4, the default of a fresh box, downloads 57 GB. Inside the engine that
+# download runs against the compose healthcheck; it has to be over before the
+# stack starts, in a container that only downloads.
+printf '\n%s\n' "fresh install on a profile that fetches its own checkpoint (qwen4)"
+rm -f "$DATA_DIR/llm/.env"
+printf '#!/bin/sh\necho "docker $*"\nexit "${DOCKER_RUN_RC:-0}"\n' > "$BIN/docker"
+# Not active, so deploy_vllm takes the `start` path, as on a fresh box.
+printf '#!/bin/sh\necho "systemctl $*"\n[ "$1" = is-active ] && exit 3\nexit 0\n' > "$BIN/systemctl"
+chmod +x "$BIN/docker" "$BIN/systemctl"
+fresh() { # fresh PROFILE -> what deploy_vllm did, no colours
+  ( set +u; LLM_PROFILE="$1"; deploy_vllm ) 2>&1 | sed 's/\x1b\[[0-9;]*m//g'
+}
+line_of() { grep -nF -- "$2" <<<"$1" | head -1 | cut -d: -f1; }
+out="$(fresh qwen4)"
+contains "the checkpoint is fetched in a download-only container" "$out" "-e LLM_DOWNLOAD_ONLY=1 -e LLM_PROFILE=qwen4"
+contains "  …with the Hub's transport probe mounted" "$out" "/llm/hf-offline.sh:/app/hf-offline.sh:ro"
+dl="$(line_of "$out" "LLM_DOWNLOAD_ONLY=1")"; st="$(line_of "$out" "systemctl start suite366-vllm.service")"
+if [[ -n "$dl" && -n "$st" && "$dl" -lt "$st" ]]; then ok "  …before the stack starts"; else ko "  …before the stack starts" "download line ${dl:-none}, start line ${st:-none}"; fi
+out="$(DOCKER_RUN_RC=1 fresh qwen4)"
+contains "an image that cannot be pulled stops the install" "$out" "docker pull"
+out="$(fresh qwen27b)"
+absent "a profile vllm serve downloads by itself fetches nothing ahead" "$out" "LLM_DOWNLOAD_ONLY"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
