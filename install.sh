@@ -61,14 +61,16 @@
 #                              the box host several organisations, seats
 #                              pooled. A secret, kept across re-runs; later:
 #                              update.sh license set -
-#   LLM_PROFILE                which generative model to serve: qwen27b
-#                              (default), rallm (the same model fine-tuned
-#                              by Devana for the Suite 366 assistant),
-#                              qwen4 (Qwen4-35B-A3B, on vLLM's own image
-#                              for that model),
-#                              orcasaq, orcasaq-batch (the same model alone
-#                              on the box: no embed, no transcription),
-#                              flash-next or gemma. Each
+#   LLM_PROFILE                which generative model to serve: qwen4
+#                              (default on a fresh box: Qwen4-35B-A3B, on
+#                              vLLM's own image for that model) or
+#                              orcasaq-batch (OrcaSAQ-2-27B alone on the box:
+#                              no embed, no transcription). Deprecated, still
+#                              served: qwen27b, rallm (the same model
+#                              fine-tuned by Devana for the Suite 366
+#                              assistant), orcasaq, flash-next, gemma. On a
+#                              box already installed, unset means the profile
+#                              it serves. Each
 #                              carries its own image, memory budget and vLLM
 #                              flags — see
 #                              llm/profiles.sh and README "Choosing a model".
@@ -79,9 +81,9 @@
 #                              profile that serves it (orcasaq-batch does not).
 #   LLM_STT_MODEL              transcription model served by a third vLLM on
 #                              /v1/audio/transcriptions. Defaults to what the
-#                              profile allows (Qwen3-ASR-1.7B with qwen27b, none
-#                              with the other two); LLM_STT_MODEL= (empty)
-#                              turns it off.
+#                              profile allows (Qwen3-ASR-1.7B, or none with
+#                              orcasaq-batch and flash-next); LLM_STT_MODEL=
+#                              (empty) turns it off.
 #   VLLM_IMAGE                 vLLM image arm64/Blackwell sm_121 (default: the
 #                              unified image CI publishes from llm/unified/,
 #                              ghcr.io/scriptor-group/suite-366-vllm, see

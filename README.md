@@ -109,14 +109,14 @@ The script is interactive (reads `/dev/tty`, so it works through
 | `ADMIN_EMAIL` | `admin@<DOMAIN>` | the appliance administrator: the only account allowed to register the first organisation (cf. § Licensing and several organisations) |
 | `APPLIANCE_CLAIM_LAN_ONLY` | empty | `1` (set by suite366-fleet): an **unclaimed** box — no `admin@<DOMAIN>` default, `ADMIN_EMAIL` may be empty, and the first administrator can only be created from the LAN (cf. § The public entrypoint) |
 | `LICENSE_KEY` | empty | optional instance licence (EdDSA JWT, scope `instance`): several organisations, seats pooled. A secret, kept across re-runs |
-| `LLM_PROFILE` | `qwen27b` | generative model: `qwen27b`, `rallm`, `orcasaq`, `orcasaq-batch`, `flash-next` or `gemma` (cf. § Choosing a model) |
+| `LLM_PROFILE` | `qwen4` | generative model: `qwen4` or `orcasaq-batch`; deprecated: `qwen27b`, `rallm`, `orcasaq`, `flash-next`, `gemma` (cf. § Choosing a model). On a box already installed, the default is the profile it serves |
 | `LLM_MODEL` | *from the profile* | override the HF id the profile names |
 | `EMBED_MODEL` | `Qwen/Qwen3-VL-Embedding-8B` | embeddings model (HF id) |
 | `VLLM_IMAGE` | `vllm/vllm-openai:v0.29.0` | base image: the embed runs it, Flash-Next and OrcaSAQ are built on it (the `gemma` profile pins its own) |
 | `PROXY_IMAGE` | `nginx:alpine` | unified vLLM proxy image |
 | `LLM_GPU_MEM_UTIL` | *from the profile* | share of the unified pool for the generative (0.45 / 0.71 / 0.55) |
 | `EMBED_GPU_MEM_UTIL` | `0.20` | share of the unified pool for embeddings |
-| `LLM_MAX_NUM_SEQS` | *from the profile* | max concurrent streams on the generative: 6 for `qwen27b` and `rallm`, 8 for `orcasaq-batch`, 2 for the others (cf. § GB10 realities) |
+| `LLM_MAX_NUM_SEQS` | *from the profile* | max concurrent streams on the generative: 6 for `qwen4`, `qwen27b` and `rallm`, 8 for `orcasaq-batch`, 2 for the others (cf. § GB10 realities) |
 | `LLM_MAX_MODEL_LEN` | *from the profile* | max context length (262144 / 131072 / 262144) |
 | `EMBED_MAX_MODEL_LEN` | `8192` | max length for embeddings (enough for RAG chunks) |
 | `VLLM_EMBEDDING_DIMENSIONS` | `4096` | embedding vector dimension (Qwen3-VL-Embedding-8B) |
@@ -388,8 +388,18 @@ models, one of them in two configurations) that were each measured end to end
 on a Spark. `LLM_PROFILE` picks it at install time, `switch-model.sh`
 changes it afterwards without a reinstall.
 
-| | `qwen27b` *(default)* | `rallm` | `qwen4` | `orcasaq` | `orcasaq-batch` | `flash-next` | `gemma` |
+`qwen4` is the default on a fresh box since 2026-12-24. `qwen4` and
+`orcasaq-batch` are the two current profiles; the five others are
+**deprecated**: the boxes that run one keep it, it stays one switch away, and
+the app shows a badge on it, but no box should be moved to one. The list and
+the default live in `llm/profiles.sh` (`LLM_PROFILES_DEPRECATED`,
+`LLM_PROFILE_DEFAULT`). Neither an update nor a re-run of `install.sh` changes
+the model of a box already installed: only `switch-model.sh`, the app's model
+page or an explicit `LLM_PROFILE` does.
+
+| | `qwen27b` | `rallm` | `qwen4` *(default)* | `orcasaq` | `orcasaq-batch` | `flash-next` | `gemma` |
 |---|---|---|---|---|---|---|---|
+| Status | deprecated | deprecated | **current** | deprecated | **current** | deprecated | deprecated |
 | Model | Qwen3.8-27B-NVFP4 | RaLLM-v2.4-NVFP4 | Qwen4-35B-A3B-FP8 | OrcaSAQ-2-27B | OrcaSAQ-2-27B, alone on the box | Qwen3.8-Flash-Next-NVFP4 | Gemma-4-26B-A4B-NVFP4 |
 | Shape | dense 27B hybrid | the same 27B, fine-tuned for the Suite 366 assistant | MoE 35B, 3B active | the same 27B, 3.2-bit trellis | the same | MoE 176B, 6B active | MoE 26B, 4B active |
 | On disk | 21.9 GB | 21.9 GB | 57 GB | 12.3 GB | 12.3 GB | 123.5 GB | 18 GB |
@@ -404,7 +414,7 @@ changes it afterwards without a reinstall.
 | Embeddings | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B | **none** (its memory is the KV cache) | Qwen3-VL-Embedding-8B | Qwen3-VL-Embedding-8B |
 | Transcription | Qwen3-ASR-1.7B (+10 GiB resident) | Qwen3-ASR-1.7B | Qwen3-ASR-1.7B | Qwen3-ASR-1.7B | **none** | none (no room) | Qwen3-ASR-1.7B (share lowered to 0.45) |
 
-**`qwen27b` is the default** because it leaves the box real headroom: 20.8 GiB
+**`qwen27b` was the default until 2026-12-24**, for the headroom it leaves the box: 20.8 GiB
 of weights, a KV cache of ~800k fp8 tokens (3x a full 262k request) and zero
 swap at idle. It is also the slowest of the four to
 decode, which is physics: 20.8 GiB over the GB10's 273 GB/s is 12 t/s, and the
@@ -453,7 +463,7 @@ request (`reasoning_effort` in the request) takes the same three values as
 times each it got 15 answers right out of 24 where `qwen27b` got 23, while
 `medium`, `xhigh` and no reasoning at all gave 23 out of 24 against 24.
 
-**`qwen4` is the newest model, and the fastest at agent work.** Qwen4-35B-A3B
+**`qwen4` is the default, and the fastest at agent work.** Qwen4-35B-A3B
 came out on 2026-12-04: a mixture of experts, 35B parameters with 3B active per
 token, vision included, Apache-2.0. The profile serves Qwen's own FP8
 checkpoint and requantises its routed experts to MXFP4 when they load. As
@@ -490,12 +500,12 @@ switch (cold caches), the whole switch taking 7 min 20 s with the model
 already on the disk. The bench replayed against that production engine gave
 the same figures as the test runs: agents 0.96 with `low`, 12 s a scenario,
 37-41 t/s on prose, 145 t/s over six streams.
-It is not the default, for four reasons that are all about age: a model one day
-old, a development build of vLLM outside the unified image, 7-8 GiB of headroom
-where `qwen27b` leaves 29, and one afternoon of one bench. The first start
-downloads 57 GB; the Hub served that repository at 5-8 MiB/s the day it came
-out, and a switch waits an hour for the engine before it rolls back — the
-download resumes where it stopped on the next try.
+Two things to know about it as a default: it runs a development build of vLLM,
+outside the unified image, and it leaves 7-8 GiB of headroom where `qwen27b`
+leaves 29. The first start downloads 57 GB; the Hub served that repository at
+5-8 MiB/s the day it came out. So the installer and a switch both fetch the
+checkpoint before the engine starts, with no deadline, and a cut download
+resumes where it stopped.
 
 **`orcasaq` is the same Qwen3.8-27B at 3.2 bits per weight.** `orcarouter`
 quantised it with a sensitivity-searched mixed-precision trellis code (the EXL3 /
@@ -586,7 +596,7 @@ A profile that leaves the memory for it also serves a **speech-to-text model**,
 in a third vLLM container (`suite366-vllm-stt`) behind the same proxy: the app's
 dictation, voice reports and meeting notes already speak the OpenAI
 `/v1/audio/transcriptions` route and only need a model to be named. Today that
-is `qwen27b`, `rallm`, `orcasaq` and `gemma` with **Qwen3-ASR-1.7B**: 4.4 GiB of weights, 30 languages detected
+is `qwen4`, `qwen27b`, `rallm`, `orcasaq` and `gemma` with **Qwen3-ASR-1.7B**: 4.4 GiB of weights, 30 languages detected
 automatically, 4.75 % WER on FLEURS French against 6.31 for Whisper-large-v3,
 and it takes the vocabulary hint the app sends with every window. Audio longer
 than 30 s is split by vLLM at the quietest point of each window, so a 5 min
@@ -662,7 +672,7 @@ not probed. `HF_HUB_DISABLE_XET` set in the environment wins either way.
 
 The switch refuses to start that
 download when the filesystem under `MODELS_DIR` has less than the profile's
-`LLM_P_DISK_GB` (`llm/profiles.sh`: 25 / 15 / 15 / 140 / 20 GB) plus a 10 GB
+`LLM_P_DISK_GB` (`llm/profiles.sh`: 65 GB for `qwen4`, 15 for `orcasaq-batch`) plus a 10 GB
 margin free — checked before anything has moved, and `--dry-run` prints the
 requirement next to what the disk has. Once the new engine serves (and at the
 end of a `converge`), dangling Docker images are pruned: `docker image prune
@@ -729,7 +739,7 @@ FlashInfer autotune sweep, Triton kernels): a restart on an unchanged config is
 96-106 s instead of 257. Change a flag that alters the compiled graph and the
 next start is cold again.
 
-**Concurrency.** `max_num_seqs=6` on `qwen27b` and `rallm`, 8 on `orcasaq-batch`,
+**Concurrency.** `max_num_seqs=6` on `qwen4`, `qwen27b` and `rallm`, 8 on `orcasaq-batch`,
 2 on the others. With 2 slots, a third message waits for a whole answer to finish before
 its prompt is even read: replaying 5 users' Suite 366 conversations on the test
 Spark (2026-10-21), the first token came after 39 s median, 47 s p90. At 6 slots
