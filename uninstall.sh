@@ -197,6 +197,8 @@ remove_systemd_units() {
     suite366-dns-fallback.service
     suite366-dns-upstream.path
     suite366-dns-upstream.service
+    suite366-certificates.path
+    suite366-certificates.service
     suite366-update-apply.path
     suite366-update-check.path
     suite366-update-apply.service

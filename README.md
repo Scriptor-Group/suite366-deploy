@@ -1182,6 +1182,22 @@ servers the box uses: an mDNS-only name is not, an Active Directory `.local`
 domain served by a regular DNS server is. `sudo update.sh browser-egress show`
 lists the entries in place.
 
+**The customer's certificate authorities** travel over the same bridge. The
+customer has no access to the system of the box, and their internal sites are
+signed by their own CA. An appliance administrator adds it in the app's
+*Appliance > Certificates* page. The app drops `certificates-requested` (JSON,
+the full list), `suite366-certificates.path` runs `update.sh certificates
+consume-trigger`, and the host **revalidates every certificate**: an authority
+(`CA:TRUE`), not expired unless already in place, never a private key, 20
+certificates and 48 KB at most. They are kept in `client-ca.pem` and written
+after the box's own CA in `values.yaml`'s `customCA`, so both survive updates and
+a re-run of `install.sh`. The release is then rolled as above, from the deployed
+chart; the app restarts. A failed roll puts the previous list back. The outcome
+is in `certificates.json`, whose presence is the app's cue: it is published on
+chart `drive` >= 0.15.0, the first to hand the certificates to the agents'
+browser. A certificate opens no network access. `sudo update.sh certificates
+show` lists them.
+
 The apply reuses the box's install-time parameters (`values.yaml`, `llm/.env`,
 `update.env`) — nothing is re-asked. After each apply, `update.sh` refreshes
 itself from the repo and re-installs the trigger units, so the update mechanism

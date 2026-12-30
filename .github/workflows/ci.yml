@@ -104,6 +104,12 @@ jobs:
       # the roll fails, the box's own address following a DHCP change.
       - name: Agents' browser intranet sites (from the app) self-test
         run: ./tools/test-browser-egress.sh
+      # The customer's certificate authorities, from the app: the request comes
+      # from the pod and ends in what the whole box trusts. Every refusal, the
+      # box's own CA kept, the previous list back when the roll fails, and the
+      # list kept by a re-run of install.sh.
+      - name: Customer certificates (from the app) self-test
+        run: ./tools/test-certificates.sh
       # A model switch cut by the reboot button left the app on a spinner for
       # six days (promaxgb10-6452, 2026-11-25): SIGTERM and SIGKILL mid-switch,
       # the resume at the next start, the rollback of a resumed switch, the lock.
