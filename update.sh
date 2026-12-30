@@ -79,6 +79,13 @@
 #                 registry needed). `refresh` recomputes the box's own
 #                 addresses in denyCidrs (boot, address change) and rolls only
 #                 when they moved. `show` lists the entries.
+#   certificates consume-trigger | show
+#                 the customer's own certificate authorities, set from the app
+#                 (Appliance → Certificates). `consume-trigger` takes the
+#                 request the app dropped, REVALIDATES it (authorities only,
+#                 not expired, no private key), adds them to the box's CA in
+#                 values.yaml's `customCA` and rolls the release from the
+#                 deployed chart. `show` lists them.
 #   dns-upstream    hand the cluster's resolver the DNS servers of the connected
 #                   interface ($DATA_DIR/dns/resolv.conf, read by the kubelet),
 #                   and restart CoreDNS when they changed. Run before k3s at
@@ -110,6 +117,9 @@
 #                     box's own addresses (always refused) and the outcome of
 #                     the last request; its PRESENCE is how the app knows this
 #                     host takes intranet requests
+#   certificates.json written by `certificates` — the customer's certificates in
+#                     place and the outcome of the last request; its PRESENCE
+#                     is how the app knows this host takes certificates
 #   check-requested   written by the app  — consumed, triggers `check`
 #   apply-requested   written by the app  — consumed, triggers `apply`
 #   shutdown-requested, reboot-requested
@@ -117,6 +127,9 @@
 #   browser-egress-requested
 #                     written by the app (JSON: the full list of entries) —
 #                     consumed, triggers `browser-egress consume-trigger`
+#   certificates-requested
+#                     written by the app (JSON: the full list of certificates)
+#                     — consumed, triggers `certificates consume-trigger`
 # The pod runs as uid/gid 1001 and k8s does NOT apply fsGroup to hostPath
 # volumes, so the dir is root:1001 mode 0770 (group-writable for triggers).
 #
@@ -268,6 +281,9 @@ APPLY_JSON="$UPDATES_DIR/apply.json"
 POWER_JSON="$UPDATES_DIR/power.json"
 HOST_JSON="$UPDATES_DIR/host.json"
 BROWSER_EGRESS_JSON="$UPDATES_DIR/browser-egress.json"
+CERTIFICATES_JSON="$UPDATES_DIR/certificates.json"
+# The certificate authorities the customer added, apart from the box's own.
+CLIENT_CA_FILE="$DATA_DIR/client-ca.pem"
 APP_GID=1001
 # Root-only working space, OUTSIDE the directory the pod can write. Every
 # file root publishes into $UPDATES_DIR is produced here and then renamed into
@@ -1258,19 +1274,19 @@ for f in (chart.get("templates") or []) + (chart.get("files") or []):
 # One helm roll on the values.yaml just rewritten. --atomic: on failure Helm
 # puts the previous release back, and the previous values.yaml comes back with
 # it — a proxy that does not start on the new lists must not stay deployed.
-browser_egress_roll() { # browser_egress_roll CHART_VERSION BACKUP -> 0 rolled, 1 failed and put back
-  local vals="$DATA_DIR/values.yaml" backup="$2" chart_dir="" rc=0
+browser_egress_roll() { # browser_egress_roll CHART_VERSION BACKUP [LABEL TIMEOUT] -> 0 rolled, 1 failed and put back
+  local vals="$DATA_DIR/values.yaml" backup="$2" label="${3:-browser-egress}" chart_dir="" rc=0
   local -a chart_args=( "$CHART_REF" --version "$1" )
   if chart_dir="$(browser_egress_release_chart "$1")"; then
     chart_args=( "$chart_dir" )
   else
     chart_dir=""
-    info "browser-egress: chart not rebuilt from the release record — fetching $CHART_REF $1"
+    info "$label: chart not rebuilt from the release record — fetching $CHART_REF $1"
   fi
   helm upgrade "$RELEASE" "${chart_args[@]}" -n "$NAMESPACE" -f "$vals" \
-    --atomic --wait --timeout 5m >/dev/null || rc=1
+    --atomic --wait --timeout "${4:-5m}" >/dev/null || rc=1
   if [[ "$rc" != 0 ]]; then
-    warn "browser-egress: helm upgrade failed and was rolled back — previous values.yaml restored (check: sudo helm history $RELEASE -n $NAMESPACE)."
+    warn "$label: helm upgrade failed and was rolled back — previous values.yaml restored (check: sudo helm history $RELEASE -n $NAMESPACE)."
     cp -f "$backup" "$vals" && chmod 0600 "$vals"
   fi
   [[ -z "$chart_dir" ]] || rm -rf "$chart_dir"
@@ -1433,6 +1449,293 @@ do_browser_egress() { # do_browser_egress consume-trigger | refresh | show
       return 1
     fi
   fi
+  return 0
+}
+
+# --- certificates: the customer's own authorities (from the app) ---------------
+# The customer has no access to the system of the box. An appliance administrator
+# adds the CA of their network in the app (Appliance → Certificates): the app
+# drops `certificates-requested` in $UPDATES_DIR (the FULL wanted list), the
+# .path unit runs `update.sh certificates consume-trigger`, and what is accepted
+# lands in values.yaml's `customCA.caCert`, after the box's own CA: the chart
+# hands it to drive-app and to the agents' browser (NODE_EXTRA_CA_CERTS).
+#   $CLIENT_CA_FILE   the customer's certificates alone. What tells them from
+#                     the box's CA, and what a re-run of install.sh puts back
+#                     into the values.yaml it regenerates (lib/suite.sh).
+# The pod is not trusted: every certificate is parsed again here. Never a
+# private key, never a certificate that is not an authority, never an expired
+# one — except one already in place, which would otherwise block every other
+# change until it is removed.
+CERTIFICATES_MIN_CHART="${CERTIFICATES_MIN_CHART:-0.15.0}"
+# Left behind by a roll that was killed: values.yaml may then hold a list the
+# release never got, so the same request must roll again.
+CERTIFICATES_PENDING="$PRIVATE_DIR/certificates-pending"
+
+#   plan VALUES CLIENT REQUEST   validate REQUEST, rewrite VALUES and CLIENT when
+#                                they differ. Prints five lines:
+#                                ok(0|1) changed(0|1) code message who.
+#   state CLIENT OUT PREV [STATUS CODE MESSAGE WHO]
+#                                write the app's state file to OUT; without a
+#                                status the `apply` record of PREV is kept.
+#   show CLIENT                  the certificates, for the operator.
+certificates_tool() { # certificates_tool plan|state|show ARGS…
+  NOW_UTC="$(now_utc)" python3 - "$@" <<'PY'
+import json, os, re, subprocess, sys
+
+MAX_COUNT, MAX_BYTES, MAX_TOTAL = 20, 48 * 1024, 64 * 1024
+PEM = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----")
+
+class Refused(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+def openssl(pem, *args):
+    r = subprocess.run(["openssl", "x509", *args], input=pem.encode(), capture_output=True)
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+def canonical(pem):
+    return openssl(pem, "-outform", "PEM")
+
+def certificates(text):
+    out = []
+    # Line by line: in values.yaml the block is indented, which openssl rejects.
+    for block in PEM.findall("\n".join(l.strip() for l in text.splitlines())):
+        pem = canonical(block)
+        if pem and pem not in out:
+            out.append(pem)
+    return out
+
+def validated(raw, in_place, rank):
+    where = "certificate %d" % rank
+    if not isinstance(raw, str):
+        raise Refused("invalid_request", where + " is not text")
+    if "PRIVATE KEY-----" in raw:
+        raise Refused("private_key", where + " carries a private key")
+    pem = canonical(raw) if PEM.fullmatch(raw.strip()) else None
+    if pem is None:
+        raise Refused("unreadable", where + " cannot be read")
+    if pem in in_place:
+        return pem
+    if "CA:TRUE" not in (openssl(pem, "-noout", "-ext", "basicConstraints") or ""):
+        raise Refused("not_ca", where + " is not a certificate authority")
+    if openssl(pem, "-noout", "-checkend", "0") is None:
+        raise Refused("expired", where + " has expired")
+    return pem
+
+def wanted(request, in_place):
+    if not isinstance(request, dict) or request.get("schema") != 1 or not isinstance(request.get("certificates"), list):
+        raise Refused("invalid_request", "the request could not be read")
+    raw = request["certificates"]
+    if len(raw) > MAX_COUNT:
+        raise Refused("too_many", "more than %d certificates" % MAX_COUNT)
+    out = []
+    for rank, item in enumerate(raw, 1):
+        pem = validated(item, in_place, rank)
+        if pem not in out:
+            out.append(pem)
+    if len("".join(out)) > MAX_BYTES:
+        raise Refused("too_large", "more than %d KB of certificates" % (MAX_BYTES // 1024))
+    return out
+
+def split_values(text):
+    """values.yaml as (before, customCA block, after)."""
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, l in enumerate(lines) if re.match(r"customCA:\s*(#.*)?$", l)), None)
+    if start is None:
+        return (text if not text or text.endswith("\n") else text + "\n"), "", ""
+    end = start + 1
+    while end < len(lines) and re.match(r"[ \t]+\S", lines[end]):
+        end += 1
+    return "".join(lines[:start]), "".join(lines[start:end]), "".join(lines[end:])
+
+def custom_ca(pems):
+    if not pems:
+        return "customCA:\n  enabled: false\n"
+    body = "".join("    " + l + "\n" for l in "".join(pems).splitlines())
+    return "customCA:\n  enabled: true\n  caCert: |\n" + body
+
+def write(path, text, mode):
+    tmp = path + ".certificates.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+def one_line(value):
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(value))[:200]
+
+def plan(values, client, request_file):
+    who = ""
+    try:
+        try:
+            request = json.loads(read(request_file))
+        except ValueError:
+            request = None
+        if isinstance(request, dict) and isinstance(request.get("requested_by"), str):
+            who = one_line(request["requested_by"])
+        in_place = certificates(read(client))
+        before, block, after = split_values(read(values))
+        present = certificates(block)
+        if any(canonical(b) is None for b in re.findall(r"-----BEGIN.*?-----END [A-Z ]+-----", re.sub(r"(?m)^[ \t]+", "", block), re.S)):
+            raise Refused("apply_failed", "customCA in values.yaml holds a certificate that cannot be read: left as it is")
+        own = [p for p in present if p not in in_place]
+        new = [p for p in wanted(request, in_place) if p not in own]
+        if len("".join(own + new)) > MAX_TOTAL:
+            raise Refused("too_large", "more than %d KB with the box's own authorities" % (MAX_TOTAL // 1024))
+        changed = own + new != present or new != in_place
+        if changed:
+            # In this order, so that a certificate of the customer's is never in
+            # values.yaml without being in their file: a run killed in between
+            # would make it one of the box's own, impossible to remove.
+            write(client, "".join(in_place + [p for p in new if p not in in_place]), 0o644)
+            write(values, before + custom_ca(own + new) + after, 0o600)
+            write(client, "".join(new), 0o644)
+        result = [1, int(changed), "", "%d certificate(s)" % len(new), who]
+    except Refused as e:
+        result = [0, 0, e.code, e.message, who]
+    print("\n".join(str(v) for v in result))
+
+def state(client, out, prev, status=None, code="", message="", who=""):
+    now = os.environ["NOW_UTC"]
+    apply = dict(status="idle", code="", message="", requested_by="", updated_at="")
+    if status:
+        apply = dict(status=status, code=code, message=message, requested_by=one_line(who), updated_at=now)
+    elif prev:
+        try:
+            old = json.loads(read(prev)).get("apply")
+            if isinstance(old, dict):
+                apply.update({k: str(old[k]) for k in apply if k in old})
+        except (ValueError, AttributeError):
+            pass
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(dict(schema=1, certificates=certificates(read(client)), apply=apply, updated_at=now), f, indent=2)
+        f.write("\n")
+
+def show(client):
+    found = certificates(read(client))
+    for pem in found:
+        print(openssl(pem, "-noout", "-subject", "-enddate", "-fingerprint", "-sha256"))
+    if not found:
+        print("no certificate added")
+
+{"plan": plan, "state": state, "show": show}[sys.argv[1]](*sys.argv[2:])
+PY
+}
+
+# certificates.json, the app's side of the bridge. Its PRESENCE is the app's cue
+# that this host takes requests, so it is published only on a chart that hands
+# the certificates to the agents' browser too, and withdrawn on an older one. A
+# cluster that does not answer changes nothing to what is published.
+write_certificates_json() { # write_certificates_json [STATUS CODE MESSAGE WHO] — no argument keeps the last result
+  have python3 && have openssl || return 0
+  [[ -f "$DATA_DIR/values.yaml" ]] || return 0
+  ensure_updates_dir
+  local tmp prev="" chart
+  if [[ $# == 0 ]]; then
+    chart="$(helm list -n "$NAMESPACE" --filter "^${RELEASE}$" -o json 2>/dev/null \
+      | sed -n 's/.*"chart":"[^"]*-\([0-9][^"]*\)".*/\1/p' | head -1 || true)"
+    [[ -n "$chart" ]] || return 0
+    if ver_gt "$CERTIFICATES_MIN_CHART" "$chart"; then rm -f "$CERTIFICATES_JSON"; return 0; fi
+  fi
+  tmp="$(private_tmp certificates.json)"
+  if published_ok "$CERTIFICATES_JSON"; then prev="$CERTIFICATES_JSON"; fi
+  if certificates_tool state "$CLIENT_CA_FILE" "$tmp" "$prev" "$@" && [[ -s "$tmp" ]]; then
+    publish_file "$tmp" "$CERTIFICATES_JSON"
+  else
+    rm -f "$tmp"
+    warn "certificates: the state file could not be written."
+  fi
+  return 0
+}
+
+do_certificates() { # do_certificates consume-trigger | show
+  local vals="$DATA_DIR/values.yaml" trigger="$UPDATES_DIR/certificates-requested"
+  local moved="" req="" backup="" client_backup="" ok="" changed="" code="" msg="" who=""
+  case "${1:-}" in
+    consume-trigger) ;;
+    show) certificates_tool show "$CLIENT_CA_FILE"; return 0 ;;
+    *) die "usage: update.sh certificates consume-trigger | show" ;;
+  esac
+  ensure_updates_dir
+
+  # Same handling as browser-egress: the trigger goes first whatever happens
+  # next, and is read ONCE, into a file only root ever held.
+  [[ -e "$trigger" || -L "$trigger" ]] || { info "certificates: no request pending."; return 0; }
+  moved="$(mktemp -u "$PRIVATE_DIR/certificates-moved.XXXXXX")"
+  if ! trigger_ok "$trigger" || ! mv -fT "$trigger" "$moved" 2>/dev/null || [[ -L "$moved" || ! -f "$moved" ]]; then
+    rm -f "$moved" "$trigger"
+    warn "certificates: the request file was refused."
+    write_certificates_json error invalid_request "the request file was refused (not a plain file from the app)" ""
+    return 0
+  fi
+  req="$(mktemp "$PRIVATE_DIR/certificates-request.XXXXXX")"
+  head -c 65537 -- "$moved" > "$req" 2>/dev/null || true
+  rm -f "$moved"
+  info "trigger certificates-requested consumed"
+  if ! have python3 || ! have openssl || [[ ! -f "$vals" ]]; then
+    rm -f "$req"
+    die "certificates: python3, openssl and $vals are required."
+  fi
+
+  # The lock is browser-egress's: both roll the same release.
+  exec 9>"$BROWSER_EGRESS_LOCK"
+  if ! flock -n 9 || browser_egress_busy; then
+    rm -f "$req"
+    warn "certificates: the box is busy (an update, a model switch or another request is running)."
+    write_certificates_json error busy "an update or a model switch is running on the box: try again when it is over" ""
+    return 0
+  fi
+  require_cluster_tools
+  read_current_state
+  if [[ -z "${cur_chart:-}" ]] || ver_gt "$CERTIFICATES_MIN_CHART" "$cur_chart"; then
+    rm -f "$req"
+    write_certificates_json error apply_failed "chart ${cur_chart:-unreadable}: $CERTIFICATES_MIN_CHART or later is needed (is the cluster up?)" ""
+    return 0
+  fi
+
+  backup="$(mktemp "$PRIVATE_DIR/values.certificates.XXXXXX")"
+  client_backup="$(mktemp "$PRIVATE_DIR/client-ca.XXXXXX")"
+  cp -f "$vals" "$backup"
+  [[ ! -f "$CLIENT_CA_FILE" ]] || cp -f "$CLIENT_CA_FILE" "$client_backup"
+  { IFS= read -r ok; IFS= read -r changed; IFS= read -r code; IFS= read -r msg; IFS= read -r who; } \
+    < <(certificates_tool plan "$vals" "$CLIENT_CA_FILE" "$req") || true
+  rm -f "$req"
+
+  if [[ "$ok" != 1 ]]; then
+    warn "certificates: request refused (${code:-invalid_request}): ${msg:-unreadable}"
+    logger -t suite366-update "certificates: request refused (${code:-invalid_request})${who:+ (by: $who)}" 2>/dev/null || true
+    write_certificates_json error "${code:-invalid_request}" "${msg:-the request could not be evaluated}" "$who"
+  elif [[ "$changed" != 1 && ! -e "$CERTIFICATES_PENDING" ]]; then
+    info "certificates: nothing to change ($msg)."
+    write_certificates_json success "" "$msg, already in place" "$who"
+  else
+    log "Certificates: applying $msg${who:+ — requested by $who}"
+    logger -t suite366-update "certificates: applying $msg${who:+ (by: $who)}" 2>/dev/null || true
+    : > "$CERTIFICATES_PENDING"
+    write_certificates_json running "" "applying: $msg" "$who"
+    # Longer than the egress proxy's roll: drive-app itself restarts.
+    if browser_egress_roll "$cur_chart" "$backup" certificates 10m; then
+      rm -f "$CERTIFICATES_PENDING"
+      write_certificates_json success "" "$msg applied" "$who"
+      log "Certificates: $msg applied."
+    else
+      install -m 0644 "$client_backup" "$CLIENT_CA_FILE"
+      logger -t suite366-update "certificates: apply failed, previous configuration restored" 2>/dev/null || true
+      write_certificates_json error apply_failed "the release could not be rolled; the previous certificates are back (journalctl -t suite366-update on the box)" "$who"
+    fi
+  fi
+  rm -f "$backup" "$client_backup"
   return 0
 }
 
@@ -3579,6 +3882,27 @@ RestartSec=120
 [Install]
 WantedBy=multi-user.target
 EOF
+  # The customer's certificates: same pair as above, for `certificates`.
+  cat > "$SYSTEMD_DIR/suite366-certificates.service" <<EOF
+[Unit]
+Description=Suite 366 — apply the customer's certificate authorities (triggered from the app UI)
+
+[Service]
+Type=oneshot
+EnvironmentFile=-$DATA_DIR/update.env
+ExecStart=$DATA_DIR/update.sh certificates consume-trigger
+ExecStopPost=-/bin/sh -c '[ "\$SERVICE_RESULT" = success ] || rm -f $UPDATES_DIR/certificates-requested'
+EOF
+  cat > "$SYSTEMD_DIR/suite366-certificates.path" <<EOF
+[Unit]
+Description=Suite 366 — watch for certificate requests
+
+[Path]
+PathExists=$UPDATES_DIR/certificates-requested
+
+[Install]
+WantedBy=multi-user.target
+EOF
   # The cluster's upstream DNS (see converge_cluster_dns): before k3s at boot,
   # so that the pods it creates read today's servers, and again whenever
   # systemd-resolved rewrites its list — a new lease, another wifi, a cable
@@ -3653,7 +3977,8 @@ EOF
   systemctl daemon-reload
   systemctl enable --now suite366-update-apply.path suite366-update-check.path \
       suite366-power-shutdown.path suite366-power-reboot.path suite366-power-booted.service \
-      suite366-host-facts.service suite366-browser-egress.path >/dev/null 2>&1 \
+      suite366-host-facts.service suite366-browser-egress.path \
+      suite366-certificates.path >/dev/null 2>&1 \
     || warn "could not enable trigger path units (systemd offline?)."
   # Enabled for the next boots, and started now WITHOUT waiting: it may roll
   # the release, and install-units also runs at the end of an apply.
@@ -3667,6 +3992,7 @@ EOF
   published_ok "$POWER_JSON" || write_power_json idle
   write_host_json
   write_browser_egress_json
+  write_certificates_json
   info "App-trigger units armed (watching $UPDATES_DIR; power requests included; intranet requests for the agents' browser too; host facts published)."
 }
 
@@ -4827,6 +5153,9 @@ case "$MODE" in
   browser-egress)
     do_browser_egress "${2:-}"
     ;;
+  certificates)
+    do_certificates "${2:-}"
+    ;;
   public-ingress)
     # What check/apply already do, on its own: for suite366-fleet, which wants
     # the entrypoint (and PUBLIC_INGRESS_PORT) before it re-points frpc.
@@ -4834,6 +5163,6 @@ case "$MODE" in
     converge_public_ingress_env
     ;;
   *)
-    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | channel [show|beta [KEY]|stable] | power shutdown|reboot | host-facts | dns-upstream | dns-fallback | browser-egress consume-trigger|refresh|show | public-ingress)"
+    die "Unknown mode '$MODE' (use: check | apply | scan-usb DIR | install-units | license set <token|-> | license show | channel [show|beta [KEY]|stable] | power shutdown|reboot | host-facts | dns-upstream | dns-fallback | browser-egress consume-trigger|refresh|show | certificates consume-trigger|show | public-ingress)"
     ;;
 esac

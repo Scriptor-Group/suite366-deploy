@@ -174,7 +174,17 @@ deploy_suite() {
     pushed)   ca_file="" ;;
     *)        ca_file="$DATA_DIR/suite366-local-ca.crt" ;;
   esac
+  # The authorities the customer added from the app (update.sh certificates):
+  # values.yaml was just regenerated, they have to be put back after the box's.
+  local client_ca="$DATA_DIR/client-ca.pem" ca_bundle=""
+  if [[ -s "$client_ca" ]]; then
+    ca_bundle="$(mktemp)"
+    { [[ -z "$ca_file" || ! -f "$ca_file" ]] || { cat "$ca_file"; echo; }; cat "$client_ca"; } \
+      | sed '/^[[:space:]]*$/d' > "$ca_bundle"
+    ca_file="$ca_bundle"
+  fi
   write_custom_ca "$vals" "$ca_file"
+  [[ -z "$ca_bundle" ]] || rm -f "$ca_bundle"
 
   info "helm install $RELEASE (pulling chart + images, several minutes)…"
   KUBECONFIG="$KUBECONFIG_PATH" run_progress "Suite 366 deployment" \

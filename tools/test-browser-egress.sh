@@ -114,12 +114,12 @@ H
   printf 'DATA_DIR=%s\nSYSTEMD_DIR=%s\nNM_DISPATCHER_DIR=%s\nK3S_CONFIG=%s\nHOST_LAYER_STAMP=%s\n' \
     "$WORK/data" "$WORK/systemd" "$WORK/nm" "$WORK/k3s-config.yaml" "$WORK/data/llm/.host-layer.sha256"
   # The paths and the helpers, as update.sh defines them.
-  sed -n '/^UPDATES_DIR=/p; /^STATE_JSON=/p; /^APPLY_JSON=/p; /^POWER_JSON=/p; /^PRIVATE_DIR=/p; /^POWER_PENDING=/p; /^POWER_PENDING_LEGACY=/p; /^HOST_JSON=/p; /^BROWSER_EGRESS_JSON=/p; /^BROWSER_EGRESS_MIN_CHART=/p; /^BROWSER_EGRESS_LOCK=/p; /^BROWSER_EGRESS_BUSY_RC=/p; /^APP_GID=/p' "$REPO/update.sh"
+  sed -n '/^UPDATES_DIR=/p; /^STATE_JSON=/p; /^APPLY_JSON=/p; /^POWER_JSON=/p; /^PRIVATE_DIR=/p; /^POWER_PENDING=/p; /^POWER_PENDING_LEGACY=/p; /^HOST_JSON=/p; /^BROWSER_EGRESS_JSON=/p; /^CERTIFICATES_JSON=/p; /^CLIENT_CA_FILE=/p; /^CERTIFICATES_MIN_CHART=/p; /^BROWSER_EGRESS_MIN_CHART=/p; /^BROWSER_EGRESS_LOCK=/p; /^BROWSER_EGRESS_BUSY_RC=/p; /^APP_GID=/p' "$REPO/update.sh"
   sed -n '/^now_utc() {/,/}$/p' "$REPO/update.sh"
   for f in json_esc ensure_updates_dir private_tmp published_ok publish_file trigger_ok write_power_json \
            host_lan_interfaces write_host_json read_current_state ver_gt require_cluster_tools \
            browser_egress_tool write_browser_egress_json browser_egress_release_chart browser_egress_roll \
-           browser_egress_busy do_browser_egress install_units; do
+           browser_egress_busy do_browser_egress certificates_tool write_certificates_json install_units; do
     sed -n "/^$f() {/,/^}/p" "$REPO/update.sh"
   done
   # chown to a gid this user may not have: the self-test runs unprivileged —
